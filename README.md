@@ -501,6 +501,7 @@ geneticist — gets both without us choosing their agent harness for them.
 | --- | --- | --- |
 | Admin | [`admin/INDEX.md`](my-farm-advisor/admin/INDEX.md) | Geoadmin workflows and interactive maps |
 | Data sources | [`data-sources/INDEX.md`](my-farm-advisor/data-sources/INDEX.md) | Data rebuilds, deterministic pipeline runs, intelligence reporting |
+| Dashboards | [`dashboards/INDEX.md`](my-farm-advisor/dashboards/INDEX.md) | Aligned one-field-year NDVI, weather, and GDD views |
 | EDA | [`eda/INDEX.md`](my-farm-advisor/eda/INDEX.md) | Exploration, comparisons, correlations, visualization, time series |
 | Field management | [`field-management/INDEX.md`](my-farm-advisor/field-management/INDEX.md) | Boundaries, CSB sampling, headlands |
 | Imagery | [`imagery/INDEX.md`](my-farm-advisor/imagery/INDEX.md) | Landsat and Sentinel-2 workflows |
@@ -508,6 +509,57 @@ geneticist — gets both without us choosing their agent harness for them.
 | Strategy | [`strategy/INDEX.md`](my-farm-advisor/strategy/INDEX.md) | Crop strategy and maturity planning |
 | Weather | [`weather/INDEX.md`](my-farm-advisor/weather/INDEX.md) | NASA POWER weather and derived analysis |
 | Data pipeline | [`data-pipeline/README.md`](my-farm-advisor/data-pipeline/README.md) | Country-aware ingest, per-field rendering, runtime management |
+
+#### Field-level EDA subskill
+
+`field-eda` is the reusable field-level EDA workflow under My Farm Advisor. It
+lives at [`eda/field-eda/`](my-farm-advisor/eda/field-eda/) and compares field
+boundaries, CDL crop history, and NASA POWER weather across fields, field-years,
+and growers. A run writes static CSV tables, PNG figures, and a JSON manifest to
+`${DATA_PIPELINE_DATA_ROOT}/data-pipeline/eda/field-eda/`.
+
+The one-time Assignment 2 report assembled from that run is committed at
+[`reports/assignment-2-field-eda/field-eda-report.pdf`](reports/assignment-2-field-eda/field-eda-report.pdf),
+with build notes and the report builder in the same folder.
+
+#### Field-year dashboard subskill (Assignment 3)
+
+`field-year-dashboard` is the reusable one-field-year dashboard workflow under
+My Farm Advisor. It lives at
+[`dashboards/field-year-dashboard/`](my-farm-advisor/dashboards/field-year-dashboard/)
+and aligns Sentinel-2 NDVI, daily NASA POWER weather, and USDA CDL crop
+composition on one shared date axis: 01 NDVI, 02 daily and 7-day precipitation,
+03 daily mean/min-max temperature with 0/30/35 °C extremes, and 04 cumulative
+GDD (base 10 °C, cap 30 °C). Headline events and data checks are numbered in a
+sidebar; every event, threshold, input hash, and limitation is recorded in
+`manifest.json`.
+
+Inputs are the field's Sentinel manifest and NDVI rasters, its
+`weather/daily_weather.csv`, the farm-year CDL table, and the optional
+`ndvi_year_crop_join.csv`. The example is `ia-r3` / 2021 soybeans (98.62% CDL,
+join agrees), with 9 NDVI scenes, 365 weather days, a frost-free season of
+April 22–October 23, 1,909 GDD, and 482 mm precipitation. The committed image is
+[`reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png`](reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png).
+Dashboard image path relative to `data-pipeline/`:
+`dashboards/field-year-dashboard/ia-r3/2021/ia-r3_2021_dashboard.png`.
+
+![ia-r3 2021 field-year dashboard](reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png)
+
+Rerun from the repository root:
+
+```bash
+DATA_PIPELINE_DATA_ROOT=/path/to/my-farm-advisor-runtime \
+  /path/to/my-farm-advisor-runtime/data-pipeline/.venv/bin/python \
+  my-farm-advisor/data-pipeline/src/scripts/run_field_dashboard.py \
+  --field ia-r3 --year 2021 \
+  --output reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png
+```
+
+Known limitations: Sentinel NDVI is a sparse scene series, and the dashed line
+is interpolation for display only; weather is a NASA POWER grid cell, not an
+on-field sensor; GDD is air-temperature based and not crop-specific; CDL
+confirms a label, not management or yield; and the demo field-level CDL tables
+end in 2023.
 
 ### 🌱 My Farm Breeding Trial Management
 
