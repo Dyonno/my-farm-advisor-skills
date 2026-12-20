@@ -41,7 +41,7 @@ class DashboardParams:
 
     data_root: Path
     grower_slug: str = "ia-demo-grower"
-    farm_slug: str = "ia-demo-farm"
+    farm_slug: str | None = None
     year: int = 2023
     baseline_start: int = 2021
     baseline_end: int = 2025
@@ -56,7 +56,8 @@ class DashboardParams:
 
     @property
     def label(self) -> str:
-        return f"{self.grower_slug}/{self.farm_slug} / {self.year}"
+        farm_label = self.farm_slug or "all farms"
+        return f"{self.grower_slug}/{farm_label} / {self.year}"
 
 
 @dataclass
@@ -64,7 +65,7 @@ class PreparedDashboard:
     """Everything computed before figures and files are written."""
 
     params: DashboardParams
-    inputs: inputs_module.DashboardInputs
+    inputs: inputs_module.GrowerInputs
     farm_metadata: dict[str, Any]
     boundaries: dict[str, Any]
     fields: pd.DataFrame
@@ -202,28 +203,34 @@ def _merge_frame(base: pd.DataFrame, extra: pd.DataFrame, columns: list[str]) ->
     return base.merge(use, on="field_slug", how="left")
 
 
-def prepare(params: DashboardParams) -> PreparedDashboard:
-    """Load all layers, compute metrics and narrative, and build coverage."""
-    inputs = inputs_module.resolve_inputs(
-        data_root=params.data_root,
-        grower_slug=params.grower_slug,
-        farm_slug=params.farm_slug,
-        year=params.year,
-        baseline_start=params.baseline_start,
-        baseline_end=params.baseline_end,
-    )
+def _concat_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
+    usable = [frame for frame in frames if frame is not None and not frame.empty]
+    if not usable:
+        for frame in frames:
+            if frame is not None:
+                return frame.copy()
+        return pd.DataFrame()
+    return pd.concat(usable, ignore_index=True)
+
+
+def _prepare_farm(
+    farm_inputs: inputs_module.DashboardInputs,
+    params: DashboardParams,
+) -> dict[str, Any]:
+    """Load and merge every layer for one farm before grower-level aggregation."""
     warnings: list[str] = []
+    boundaries = inputs_module.load_boundaries(farm_inputs)
+    fields = inputs_module.load_field_metadata(farm_inputs, boundaries)
+    fields["farm_slug"] = farm_inputs.farm_slug
 
-    farm_metadata = inputs_module.load_farm_metadata(inputs)
-    boundaries = inputs_module.load_boundaries(inputs)
-    fields = inputs_module.load_field_metadata(inputs, boundaries)
-
-    soil, soil_warnings = inputs_module.load_soil_summary(inputs)
-    terrain, terrain_warnings = inputs_module.load_terrain_summary(inputs)
-    weather, weather_warnings = inputs_module.load_weather(inputs)
-    cdl, cdl_warnings = inputs_module.load_cdl(inputs)
-    rotation, rotation_warnings = inputs_module.load_crop_rotation(inputs)
-    warnings.extend(soil_warnings + terrain_warnings + weather_warnings + cdl_warnings + rotation_warnings)
+    soil, soil_warnings = inputs_module.load_soil_summary(farm_inputs)
+    terrain, terrain_warnings = inputs_module.load_terrain_summary(farm_inputs)
+    weather, weather_warnings = inputs_module.load_weather(farm_inputs)
+    cdl, cdl_warnings = inputs_module.load_cdl(farm_inputs)
+    rotation, rotation_warnings = inputs_module.load_crop_rotation(farm_inputs)
+    warnings.extend(
+        soil_warnings + terrain_warnings + weather_warnings + cdl_warnings + rotation_warnings
+    )
 
     fields = _merge_frame(
         fields,
@@ -265,7 +272,69 @@ def prepare(params: DashboardParams) -> PreparedDashboard:
     )
     fields = soil_metrics.compute_soil_health(fields)
 
-    # Weather baseline and target-year field summaries.
+    ndvi_scenes, ndvi_warnings = ndvi_metrics.load_ndvi_scenes(
+        farm_inputs, min_valid_pct=params.ndvi_min_valid_pct
+    )
+    warnings.extend(ndvi_warnings)
+
+    return {
+        "farm_slug": farm_inputs.farm_slug,
+        "warnings": warnings,
+        "boundaries": boundaries,
+        "fields": fields,
+        "weather": weather,
+        "cdl": cdl,
+        "rotation": rotation,
+        "ndvi_scenes": ndvi_scenes,
+        "metadata": inputs_module.load_farm_metadata(farm_inputs),
+    }
+
+
+def prepare(params: DashboardParams) -> PreparedDashboard:
+    """Load all farms for the grower, compute metrics and narrative, build coverage."""
+    grower_inputs = inputs_module.resolve_grower_inputs(
+        data_root=params.data_root,
+        grower_slug=params.grower_slug,
+        year=params.year,
+        farm_slug=params.farm_slug,
+        baseline_start=params.baseline_start,
+        baseline_end=params.baseline_end,
+    )
+    parts = [_prepare_farm(farm_inputs, params) for farm_inputs in grower_inputs.farms]
+    multi_farm = len(parts) > 1
+    warnings: list[str] = []
+    for part in parts:
+        prefix = f"{part['farm_slug']}: " if multi_farm else ""
+        warnings.extend(prefix + warning for warning in part["warnings"])
+
+    farm_metadata: dict[str, Any] = {"farms": [], "grower": {}}
+    boundary_features: list[dict[str, Any]] = []
+    for part in parts:
+        metadata = part["metadata"] if isinstance(part["metadata"], dict) else {}
+        farm_entry = metadata.get("farm") if isinstance(metadata.get("farm"), dict) else {}
+        farm_entry = dict(farm_entry)
+        farm_entry["farm_slug"] = part["farm_slug"]
+        farm_metadata["farms"].append(farm_entry)
+        if isinstance(metadata.get("grower"), dict) and metadata["grower"]:
+            farm_metadata["grower"] = metadata["grower"]
+        collection = part["boundaries"] if isinstance(part["boundaries"], dict) else {}
+        for feature in collection.get("features", []):
+            if not isinstance(feature, dict):
+                continue
+            item = dict(feature)
+            props = dict(item.get("properties") or {})
+            props.setdefault("farm_slug", part["farm_slug"])
+            item["properties"] = props
+            boundary_features.append(item)
+    boundaries = {"type": "FeatureCollection", "features": boundary_features}
+
+    fields = _concat_frames([part["fields"] for part in parts])
+    weather = _concat_frames([part["weather"] for part in parts])
+    cdl = _concat_frames([part["cdl"] for part in parts])
+    rotation = _concat_frames([part["rotation"] for part in parts])
+    ndvi_scenes = _concat_frames([part["ndvi_scenes"] for part in parts])
+
+    # Weather baseline and target-year field summaries across all reporting fields.
     weather_field_yearly = weather_metrics.compute_field_year_weather(
         weather, sorted(set(params.baseline_years) | {params.year})
     )
@@ -309,7 +378,9 @@ def prepare(params: DashboardParams) -> PreparedDashboard:
     )
 
     # Crop history and rotation outlook.
-    cdl_history = summarize_crop_history(cdl, list(inputs.field_slugs), params.year)
+    cdl_history = summarize_crop_history(
+        cdl, list(grower_inputs.field_slugs), params.year
+    )
     if not cdl_history.empty:
         crop_target = cdl_history.loc[cdl_history["year"] == int(params.year)].rename(
             columns={
@@ -362,10 +433,6 @@ def prepare(params: DashboardParams) -> PreparedDashboard:
             fields[column] = np.nan
 
     # Sentinel NDVI scene statistics and target-year metrics.
-    ndvi_scenes, ndvi_warnings = ndvi_metrics.load_ndvi_scenes(
-        inputs, min_valid_pct=params.ndvi_min_valid_pct
-    )
-    warnings.extend(ndvi_warnings)
     ndvi_summary = ndvi_metrics.summarize_target_year(ndvi_scenes, params.year)
     fields = _merge_frame(
         fields,
@@ -387,12 +454,14 @@ def prepare(params: DashboardParams) -> PreparedDashboard:
 
     # Field-level actions and ranks depend on merged NDVI + soil metrics.
     fields = narrative_module.build_field_actions(fields)
-    field_order_map = {slug: index for index, slug in enumerate(inputs.field_slugs)}
+    field_order_map = {
+        slug: index for index, slug in enumerate(grower_inputs.field_slugs)
+    }
     fields["_field_order"] = fields["field_slug"].map(field_order_map).fillna(len(field_order_map))
     fields = fields.sort_values("_field_order", kind="stable").drop(columns="_field_order").reset_index(drop=True)
 
     # Coverage summary.
-    field_count = len(inputs.field_slugs)
+    field_count = len(grower_inputs.field_slugs)
     ndvi_fields = int(fields["peak_ndvi"].notna().sum()) if "peak_ndvi" in fields else 0
     soil_fields = (
         int((fields.get("soil_health_coverage_pct", pd.Series(dtype=float)).fillna(0) > 0).sum())
@@ -421,6 +490,8 @@ def prepare(params: DashboardParams) -> PreparedDashboard:
     target_scenes = ndvi_scenes.loc[ndvi_scenes["year"] == int(params.year)] if not ndvi_scenes.empty else ndvi_scenes
     coverage = {
         "field_count": field_count,
+        "farm_count": len(grower_inputs.farms),
+        "farm_slugs": list(grower_inputs.farm_slugs),
         "fields_with_full_layers": int(full_mask.sum()) if not fields.empty else 0,
         "boundary_fields": boundary_fields,
         "ndvi_fields": ndvi_fields,
@@ -433,8 +504,8 @@ def prepare(params: DashboardParams) -> PreparedDashboard:
         "weather_fields": weather_fields,
         "cdl_fields": cdl_fields,
         "terrain_statuses": (
-            terrain["conditioning_status"].fillna("unknown").value_counts().to_dict()
-            if "conditioning_status" in terrain.columns and not terrain.empty
+            fields["conditioning_status"].fillna("unknown").value_counts().to_dict()
+            if "conditioning_status" in fields.columns
             else {}
         ),
     }
@@ -475,7 +546,7 @@ def prepare(params: DashboardParams) -> PreparedDashboard:
 
     return PreparedDashboard(
         params=params,
-        inputs=inputs,
+        inputs=grower_inputs,
         farm_metadata=farm_metadata,
         boundaries=boundaries,
         fields=fields,
@@ -938,13 +1009,41 @@ def build_html(
     county_label = _county_label(fields)
     state = str(fields["state"].dropna().iloc[0]) if not fields.empty and fields["state"].notna().any() else ""
     grower_label = _pretty_entity(params.grower_slug, state, "grower")
+    farm_count = int(data.coverage.get("farm_count", 1))
+    farm_slugs = list(data.coverage.get("farm_slugs") or [])
     farm_display = None
-    farm_json = data.farm_metadata.get("farm", {}) if isinstance(data.farm_metadata, dict) else {}
-    if isinstance(farm_json, dict):
-        display = farm_json.get("display_name")
+    farms_meta = data.farm_metadata.get("farms") if isinstance(data.farm_metadata, dict) else None
+    if isinstance(farms_meta, list) and farms_meta:
+        first_farm = farms_meta[0] if isinstance(farms_meta[0], dict) else {}
+        display = first_farm.get("display_name")
         if display and str(display).lower() not in {"default farm", "none"}:
             farm_display = str(display)
-    farm_label = farm_display or _pretty_entity(params.farm_slug, state, "farm")
+    else:
+        farm_json = data.farm_metadata.get("farm", {}) if isinstance(data.farm_metadata, dict) else {}
+        if isinstance(farm_json, dict):
+            display = farm_json.get("display_name")
+            if display and str(display).lower() not in {"default farm", "none"}:
+                farm_display = str(display)
+    if params.farm_slug:
+        farm_label = farm_display or _pretty_entity(params.farm_slug, state, "farm")
+        farm_chip = (
+            f'<span class="chip"><strong>Farm:</strong> {_esc(farm_label)} '
+            f'<span>({_esc(params.farm_slug)})</span></span>'
+        )
+    elif farm_count == 1:
+        slug = farm_slugs[0] if farm_slugs else "farm"
+        farm_label = farm_display or _pretty_entity(slug, state, "farm")
+        farm_chip = (
+            f'<span class="chip"><strong>Farm:</strong> {_esc(farm_label)} '
+            f'<span>({_esc(slug)})</span></span>'
+        )
+    else:
+        farm_label = f"{farm_count} farms"
+        farm_chip = (
+            f'<span class="chip"><strong>Farms:</strong> {_esc(farm_label)} '
+            f'<span>({_esc(", ".join(farm_slugs))})</span></span>'
+        )
+    hero_label = grower_label if farm_count > 1 and not params.farm_slug else farm_label
     generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
     field_count = int(data.coverage.get("field_count", len(fields)))
@@ -1043,11 +1142,11 @@ def build_html(
     body = f"""
 <header class="hero">
   <div class="hero__eyebrow">Final Project · Row Crop Intelligence Data Dashboard</div>
-  <h1>{_esc(farm_label)} · {params.year} Crop Intelligence</h1>
-  <p class="hero__sub">A grower-level view of canopy performance, weather stress, crop history, soil health, and field-level decision priorities across every field on {_esc(farm_label)}.</p>
+  <h1>{_esc(hero_label)} · {params.year} Crop Intelligence</h1>
+  <p class="hero__sub">A grower-level view of canopy performance, weather stress, crop history, soil health, and field-level decision priorities across every field in the grower portfolio.</p>
   <div class="hero__chips">
     <span class="chip"><strong>Grower:</strong> {_esc(grower_label)} <span>({_esc(params.grower_slug)})</span></span>
-    <span class="chip"><strong>Farm:</strong> {_esc(farm_label)} <span>({_esc(params.farm_slug)})</span></span>
+    {farm_chip}
     <span class="chip"><strong>Analysis year:</strong> {params.year}</span>
     <span class="chip"><strong>Climate baseline:</strong> {_esc(baseline_label)}</span>
     <span class="chip"><strong>Fields:</strong> {field_count} · {_fmt_number(total_acres, 0)} acres</span>
@@ -1062,9 +1161,9 @@ def build_html(
   <div class="section-head">
     <div>
       <div class="section-head__eyebrow">01 / Geospatial layer</div>
-      <h2>Where the 2023 signals sit across the farm</h2>
+      <h2>Where the 2023 signals sit across the grower's fields</h2>
     </div>
-    <p>Field boundaries are displayed in WGS84 (EPSG:4326); the farm spans {_esc(county_label or "the farm footprint")}. Switch metric layers to connect spatial patterns with crop, soil, and weather context.</p>
+    <p>Field boundaries are displayed in WGS84 (EPSG:4326); the portfolio spans {_esc(county_label or "the grower footprint")}. Switch metric layers to connect spatial patterns with crop, soil, and weather context.</p>
   </div>
   <div class="grid">
     <article class="chart-card span-12 chart-card--map">
@@ -1080,7 +1179,7 @@ def build_html(
       <div class="section-head__eyebrow">02 / Exploratory analysis</div>
       <h2>Canopy, crop mix & field comparisons</h2>
     </div>
-    <p>NDVI curves come from usable Sentinel-2 scene field means; the ranking compares 2023 peak canopy vigour within the farm. CDL composition confirms the crop label for each field-year.</p>
+    <p>NDVI curves come from usable Sentinel-2 scene field means; the ranking compares 2023 peak canopy vigour within the grower portfolio. CDL composition confirms the crop label for each field-year.</p>
   </div>
   <div class="grid">
     {_html_chart_card(figure_divs["ndvi"], "2023 NDVI seasonal curves by field", "Observed scene means; use the dropdown to focus one field against the farm average.", span="span-8")}
@@ -1099,7 +1198,7 @@ def build_html(
     <p>Fixed Apr 1–Oct 31 season across all fields and years. Bars show farm-mean seasonal precipitation; the line shows GDD (base 10 °C, cap 30 °C). Dotted lines mark the 5-year baseline means.</p>
   </div>
   <div class="grid">
-    {_html_chart_card(figure_divs["weather_trends"], "Seasonal precipitation & GDD by year", f"Farm average across 10 fields; {params.year} highlighted.", span="span-6")}
+    {_html_chart_card(figure_divs["weather_trends"], "Seasonal precipitation & GDD by year", f"Grower-field average across {field_count} fields; {params.year} highlighted.", span="span-6")}
     {_html_chart_card(figure_divs["precip_cumulative"], f"{params.year} cumulative precipitation vs baseline", "Baseline band shows the 2021–2025 min–max envelope; dashed line is the baseline mean.", span="span-6")}
     <article class="table-card span-12">
       <div class="table-card__head"><h3>5-year growing-season baseline table</h3><p>Precipitation, growing degree days, heat-stress days, and heavy-rain days per year.</p></div>
@@ -1221,9 +1320,24 @@ def _manifest(
     output_records: dict[str, dict[str, Any] | None],
 ) -> dict[str, Any]:
     ndvi_manifest_records: dict[str, dict[str, Any] | None] = {}
-    for slug in data.inputs.field_slugs:
-        path = data.inputs.field_roots[slug] / "satellite" / "sentinel" / "manifest.json"
-        ndvi_manifest_records[slug] = _file_record(path)
+    farm_records: list[dict[str, Any]] = []
+    for farm in data.inputs.farms:
+        farm_records.append(
+            {
+                "farm_slug": farm.farm_slug,
+                "field_slugs": [str(slug) for slug in farm.field_slugs],
+                "boundaries": _file_record(farm.boundaries_path),
+                "weather": _file_record(farm.weather_path),
+                "cdl": _file_record(farm.cdl_path),
+                "crop_rotation": _file_record(farm.crop_rotation_path),
+                "soil_summary": _file_record(farm.soil_summary_path),
+                "soil_fields": _file_record(farm.soil_fields_path),
+                "terrain_farm_summary": _file_record(farm.terrain_farm_summary_path),
+            }
+        )
+        for slug in farm.field_slugs:
+            path = farm.field_roots[slug] / "satellite" / "sentinel" / "manifest.json"
+            ndvi_manifest_records[slug] = _file_record(path)
 
     fields = data.fields
     top_ndvi = None
@@ -1237,6 +1351,8 @@ def _manifest(
     soil_ranked = fields.sort_values("soil_health_score", ascending=False, na_position="last") if not fields.empty else fields
     summary = {
         "fields_analyzed": int(data.coverage.get("field_count", len(fields))),
+        "farm_count": len(data.inputs.farms),
+        "farm_slugs": list(data.inputs.farm_slugs),
         "total_acres": float(fields["area_acres"].sum()) if "area_acres" in fields else None,
         "avg_peak_ndvi": float(fields["peak_ndvi"].mean()) if "peak_ndvi" in fields and fields["peak_ndvi"].notna().any() else None,
         "top_peak_ndvi_field": top_ndvi,
@@ -1252,12 +1368,16 @@ def _manifest(
         "target_weather": data.baseline.get("target", {}),
         "baseline": data.baseline,
         "coverage": data.coverage,
+        "variable_importance": data.narrative.get("variable_importance"),
     }
+    single_farm = data.inputs.farms[0].farm_slug if len(data.inputs.farms) == 1 else None
     return {
         "dataset_name": "row_crop_intelligence_dashboard",
         "generated_at": datetime.now(UTC).isoformat(),
         "grower_slug": data.inputs.grower_slug,
-        "farm_slug": data.inputs.farm_slug,
+        "farm_slug": single_farm,
+        "farm_slugs": list(data.inputs.farm_slugs),
+        "farm_count": len(data.inputs.farms),
         "year": data.inputs.year,
         "baseline": {
             "start_year": data.inputs.baseline_start,
@@ -1274,13 +1394,7 @@ def _manifest(
         "field_order": [str(slug) for slug in data.inputs.field_slugs],
         "inputs": {
             "data_root": str(data.inputs.data_root),
-            "boundaries": _file_record(data.inputs.boundaries_path),
-            "weather": _file_record(data.inputs.weather_path),
-            "cdl": _file_record(data.inputs.cdl_path),
-            "crop_rotation": _file_record(data.inputs.crop_rotation_path),
-            "soil_summary": _file_record(data.inputs.soil_summary_path),
-            "soil_fields": _file_record(data.inputs.soil_fields_path),
-            "terrain_farm_summary": _file_record(data.inputs.terrain_farm_summary_path),
+            "farms": farm_records,
             "ndvi_manifests": ndvi_manifest_records,
         },
         "methods": {
@@ -1298,7 +1412,7 @@ def _manifest(
                 "heat_day": "T2M_MAX >= 30 C",
                 "extreme_heat_day": "T2M_MAX >= 35 C",
                 "heavy_rain_day": "daily precipitation >= 25 mm",
-                "baseline": "mean across 2021-2025 farm-year values (including target year)",
+                "baseline": "mean across 2021-2025 grower-field mean values (including target year)",
             },
             "soil_health_score": {
                 "range": "0-100",
@@ -1306,6 +1420,10 @@ def _manifest(
                 "component_weights_sum": round(sum(spec["weight"] for spec in soil_metrics.COMPONENT_SPECS), 6),
                 "missing_data_rule": "missing components omitted and remaining weights renormalized; coverage_pct shows available weight",
                 "limiting_component": "component with largest weighted gap: weight * (100 - component_score)",
+            },
+            "variable_importance": {
+                "method": "Absolute Pearson correlation between 2023 field peak NDVI and available field-level drivers, plus limiting-component counts and weather anomalies.",
+                "caveat": "Across-field associations are screening signals, not causal proof, and peak NDVI is not a yield estimate.",
             },
             "crop": {
                 "source": "USDA CDL full composition; dominant crop by pixel_count per field-year; purity recomputed as 100 * dominant_pixel_count / total_pixel_count",
@@ -1325,6 +1443,7 @@ def _manifest(
             "CDL confirms an annual crop label, not management, variety, or yield; field-level CDL tables in this runtime stop at 2023.",
             "The Soil Health Score is a heuristic comparative index; field-specific lab testing and conservation planning should guide final decisions.",
             "Terrain derivatives are screening proxies; the runtime's DEM conditioning backend status is recorded in terrain summaries.",
+            "Variable-importance correlations are across-field screening associations, not causal inference or yield prediction.",
         ],
         "command": sys.argv,
     }
@@ -1386,6 +1505,7 @@ def write_outputs(data: PreparedDashboard, params: DashboardParams) -> dict[str,
     outputs: dict[str, dict[str, Any] | None] = {}
     field_metric_columns = [
         "field_slug",
+        "farm_slug",
         "field_id",
         "boundary_id",
         "county",
@@ -1502,9 +1622,11 @@ def describe(params: DashboardParams) -> str:
     data = prepare(params)
     fields = data.fields
     top = fields.sort_values("peak_ndvi", ascending=False).head(1)
+    farm_list = ", ".join(data.inputs.farm_slugs)
     lines = [
         "Row Crop Intelligence dashboard plan",
-        f"  grower/farm/year: {params.grower_slug}/{params.farm_slug} / {params.year}",
+        f"  grower/year: {params.grower_slug} / {params.year}",
+        f"  farms: {len(data.inputs.farms)} ({farm_list})",
         f"  climate baseline: {params.baseline_start}-{params.baseline_end} (fixed Apr 1-Oct 31 season)",
         f"  fields: {len(fields)} · acres: {_fmt_number(fields['area_acres'].sum(), 0)}",
         f"  coverage: {data.coverage.get('fields_with_full_layers')}/{data.coverage.get('field_count')} fields with full layers; "

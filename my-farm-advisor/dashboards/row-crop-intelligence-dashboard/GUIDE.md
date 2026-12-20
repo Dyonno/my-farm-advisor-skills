@@ -3,11 +3,13 @@
 ## What the page is for
 
 The field-year dashboard answers a timing question for one field. This
-grower-level dashboard answers a portfolio question for one farm and one
+grower-level dashboard answers a portfolio question for one grower and one
 analysis year: **how do canopy performance, weather, soil, and terrain line up
 across every field, and where should management attention go first?**
 
-All ten fields on the selected farm are analyzed together. The layout is fixed:
+By default every farm under `growers/<grower>/farms/` is discovered and all of
+their fields are analyzed together (pass `--farm` to restrict to one farm). The
+layout is fixed:
 
 1. Header, KPI band, and three story cards
 2. Field-boundary map with selectable metric layers
@@ -15,7 +17,8 @@ All ten fields on the selected farm are analyzed together. The layout is fixed:
 4. 2021–2025 weather/climate baseline views
 5. Soil health score chart, formula panel, and raw-input table
 6. All-field decision-support scorecard
-7. Auto-generated narrative, priorities, and limitations
+7. Auto-generated narrative with a lead **“What mattered most”** variable
+   importance synthesis, priorities, and limitations
 
 The default analysis year is 2023 with a 2021–2025 weather baseline; both are
 CLI options.
@@ -23,9 +26,13 @@ CLI options.
 ## How the inputs are resolved
 
 `inputs.py` resolves all paths from `DATA_PIPELINE_DATA_ROOT`; nothing is
-hard-coded to a checkout. For a grower/farm it discovers field slugs from
-`manifests/field-inventory.csv` (falling back to `fields/` directory names) and
-maps both boundary `field_id` values and slugs to a canonical `field_slug`.
+hard-coded to a checkout. `resolve_grower_inputs` discovers every farm under the
+grower (or one farm when `--farm` is supplied) and resolves each farm with
+`resolve_inputs`. Field slugs come from `manifests/field-inventory.csv`
+(falling back to `fields/` directory names); boundary `field_id` values and
+slugs both map to a canonical `field_slug`. When a grower has more than one
+farm, slugs are prefixed `<farm>/<field>` so joins and outputs cannot collide;
+single-farm growers keep their original slugs.
 
 Farm-level tables are preferred, with per-field fallbacks:
 
@@ -129,6 +136,24 @@ stress, build soil function, watch drought stress, protect organic matter,
 conserve erosion-prone ground). The narrative lists the top priority fields and
 the rotation outlook.
 
+### Variable importance synthesis
+
+`narrative.build_variable_importance` summarizes what appears to matter most in
+the target year without fitting a causal or yield model:
+
+- **Ranked associations**: absolute Pearson correlation between 2023 field peak
+  NDVI and available drivers (Soil Health Score, available water capacity,
+  organic matter, pH, season precipitation, GDD, median slope) across fields
+  with at least three complete pairs.
+- **Soil constraint**: the most frequent limiting component from the Soil
+  Health Score.
+- **Weather backdrop**: target-year precipitation and GDD anomalies and
+  extreme-heat days versus baseline.
+- **Caveat**: across-field correlations are screening clues; crop mix, sparse
+  Sentinel cadence, and unmeasured management can confound them. The dashboard
+  and `manifest.json` both state that these are not causal proof or yield
+  estimates.
+
 ## Reading the dashboard
 
 ### KPI band and story cards
@@ -185,9 +210,10 @@ if the tiles are unavailable.
 
 The scorecard places each field's crop, acres, canopy metrics, usable/total
 scene counts, weather, soil score, organic matter, AWC, rotation outlook,
-priority tier, and priority action in one row. The narrative repeats the key
-interpretation in prose and bullets, lists priority fields, and ends with data
-coverage, methods, and limitations.
+priority tier, and priority action in one row (with a `farm_slug` column in the
+CSV export). The narrative opens with **What mattered most in the target year**,
+then repeats the key interpretation in prose and bullets, lists priority
+fields, and ends with data coverage, methods, and limitations.
 
 ## Worked example: ia-demo-grower, 2023
 
@@ -209,6 +235,11 @@ Iowa:
 - **Terrain**: median slope ranges roughly 1.7–2.5%. The runtime's optional DEM
   conditioning backend was unavailable, so slope/risk proxies use the
   unconditioned DEM; the narrative and manifest record this status.
+- **What mattered most**: strongest across-field peak-NDVI associations in 2023
+  were organic matter (r = −0.58), GDD (r = −0.58), and soil pH (r = +0.39);
+  available water capacity was the most frequent limiting soil component
+  (6/10 fields), with a drier and hotter season than the baseline. These are
+  screening associations across 10 fields, not causal proof.
 - **Priorities**: `ia-r7`, `ia-r9`, and `ia-r2` are High; `ia-r5` and `ia-r4`
   are Medium; the remaining fields are Maintain. The heuristic rotation outlook
   projects 8 fields to Corn and 2 to Soybeans, with lower confidence on `ia-r4`.
@@ -217,7 +248,8 @@ Iowa:
 
 The modules are importable without the CLI. A caller can:
 
-- resolve runtime paths with `inputs.resolve_inputs(...)`
+- resolve a grower's farms with `inputs.resolve_grower_inputs(...)` (or one
+  farm with `inputs.resolve_inputs(...)`)
 - load layers with `inputs.load_*`
 - compute soil scores with `soil_metrics.compute_soil_health(...)`
 - summarize NDVI with `ndvi_metrics.summarize_target_year(...)` or
@@ -225,8 +257,9 @@ The modules are importable without the CLI. A caller can:
 - compute weather baselines with
   `weather_metrics.compute_field_year_weather(...)`,
   `compute_farm_yearly_weather(...)`, and `compute_cumulative_precipitation(...)`
-- build actions and narrative with `narrative.build_field_actions(...)` and
-  `narrative.build_narrative(...)`
+- build actions, variable importance, and narrative with
+  `narrative.build_field_actions(...)`, `narrative.build_variable_importance(...)`,
+  and `narrative.build_narrative(...)`
 - render figures with the builders in `plotting.py`
 
 `row_crop_dashboard.prepare(...)` returns a `PreparedDashboard` with all frames
@@ -237,7 +270,8 @@ dashboard, manifest, and docs agree.
 ## Extension points
 
 - Change the analysis year or baseline with `--year`, `--baseline-start`, and
-  `--baseline-end`; labels and manifest fields follow automatically.
+  `--baseline-end`; labels and manifest fields follow automatically. Use
+  `--farm` to analyze a single farm instead of all farms under the grower.
 - Add map layers in `map_panel.LAYER_SPECS` (and the matching payload field);
   add the columns to `PreparedDashboard.fields` first.
 - Adjust Soil Health Score weights or thresholds only in `soil_metrics.py` and

@@ -4,12 +4,14 @@
 Usage:
     DATA_PIPELINE_DATA_ROOT=/abs/path \\
         python data-pipeline/src/scripts/run_row_crop_dashboard.py \\
-        --grower ia-demo-grower --farm ia-demo-farm --year 2023
+        --grower ia-demo-grower --year 2023
+    # Optional: --farm ia-demo-farm to restrict the run to one farm
 
-The command loads every field on the farm, computes 2023 NDVI, 2021-2025
+With --farm omitted, the command discovers every farm under the grower and
+analyzes all fields together. It computes target-year NDVI, 2021-2025
 growing-season weather baseline metrics, CDL crop history, and the transparent
-Soil Health Score, then writes a self-contained interactive Plotly HTML
-dashboard plus supporting CSVs and manifest under:
+Soil Health Score, then writes one interactive Plotly HTML dashboard plus
+supporting CSVs and manifest under:
 
     ${DATA_PIPELINE_DATA_ROOT}/dashboards/row-crop-intelligence/<grower>/<year>/
 """
@@ -33,7 +35,6 @@ from reporting_bootstrap import ensure_skill_path  # noqa: E402
 
 DEFAULT_ARTIFACTS_DIR = DATA_ROOT / "dashboards" / "row-crop-intelligence"
 DEFAULT_GROWER = "ia-demo-grower"
-DEFAULT_FARM = "ia-demo-farm"
 DEFAULT_YEAR = 2023
 DEFAULT_BASELINE_START = 2021
 DEFAULT_BASELINE_END = 2025
@@ -53,8 +54,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--farm",
-        default=DEFAULT_FARM,
-        help=f"Farm slug (default: {DEFAULT_FARM})",
+        default=None,
+        help=(
+            "Optional farm slug; omit to analyze every farm discovered "
+            "under the grower"
+        ),
     )
     parser.add_argument(
         "--year",

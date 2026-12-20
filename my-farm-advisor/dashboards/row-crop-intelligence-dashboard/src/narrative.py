@@ -42,6 +42,105 @@ def _field_phrase(row: pd.Series) -> str:
     return f"{row['field_slug']} ({row.get('crop_name', 'crop n/a')}, {_number(row.get('peak_ndvi'), 2)} peak NDVI)"
 
 
+VARIABLE_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("soil_health_score", "Soil Health Score"),
+    ("total_aws_inches", "Available water capacity"),
+    ("avg_om_pct", "Organic matter"),
+    ("avg_ph", "Soil pH"),
+    ("season_precip_mm", "Season precipitation"),
+    ("season_gdd", "Growing degree days"),
+    ("slope_percent_p50", "Median slope"),
+)
+
+
+def _pearson_with_peak(fields: pd.DataFrame, column: str) -> tuple[float, int]:
+    if column not in fields.columns or "peak_ndvi" not in fields.columns:
+        return np.nan, 0
+    pair = fields[[column, "peak_ndvi"]].copy()
+    pair[column] = pd.to_numeric(pair[column], errors="coerce")
+    pair["peak_ndvi"] = pd.to_numeric(pair["peak_ndvi"], errors="coerce")
+    pair = pair.dropna()
+    if len(pair) < 3 or pair[column].nunique() < 2 or pair["peak_ndvi"].nunique() < 2:
+        return np.nan, int(len(pair))
+    corr = pair[column].corr(pair["peak_ndvi"])
+    return (float(corr) if pd.notna(corr) else np.nan), int(len(pair))
+
+
+def build_variable_importance(
+    fields: pd.DataFrame,
+    target_row: dict[str, Any],
+    baseline: dict[str, Any],
+    year: int,
+) -> dict[str, Any]:
+    """Summarize the leading screening variables for the target year."""
+    associations: list[dict[str, Any]] = []
+    for column, label in VARIABLE_CANDIDATES:
+        r, n = _pearson_with_peak(fields, column)
+        if np.isfinite(r):
+            associations.append(
+                {
+                    "variable": label,
+                    "column": column,
+                    "pearson_r": round(r, 3),
+                    "n_fields": n,
+                    "direction": "positive" if r >= 0 else "negative",
+                }
+            )
+    associations.sort(key=lambda item: abs(item["pearson_r"]), reverse=True)
+
+    limiting_series = fields["limiting_component"].fillna("Unknown")
+    counts = limiting_series.value_counts()
+    top_limiter = str(counts.index[0]) if not counts.empty else "n/a"
+    limiter_count = int(counts.iloc[0]) if not counts.empty else 0
+
+    leading: list[dict[str, Any]] = []
+    for item in associations[:3]:
+        leading.append(
+            {
+                **item,
+                "evidence": (
+                    f"r = {item['pearson_r']:+.2f} with {year} peak NDVI "
+                    f"across {item['n_fields']} fields"
+                ),
+            }
+        )
+    if top_limiter != "n/a":
+        leading.append(
+            {
+                "variable": top_limiter,
+                "column": "limiting_component",
+                "pearson_r": None,
+                "n_fields": len(fields),
+                "evidence": (
+                    f"most frequent limiting soil component "
+                    f"({limiter_count} of {len(fields)} fields)"
+                ),
+            }
+        )
+
+    return {
+        "associations_with_peak_ndvi": associations,
+        "most_common_limiting_component": {
+            "component": top_limiter,
+            "fields": limiter_count,
+            "field_count": len(fields),
+        },
+        "weather_signal": {
+            "precip_mm": target_row.get("precip_mm"),
+            "precip_anomaly_pct": target_row.get("precip_anomaly_pct"),
+            "gdd": target_row.get("gdd"),
+            "gdd_anomaly": target_row.get("gdd_anomaly"),
+            "extreme_heat_days": target_row.get("extreme_heat_days"),
+            "baseline_extreme_heat_days_mean": baseline.get("extreme_heat_days_mean"),
+        },
+        "leading_variables": leading,
+        "caveat": (
+            "Across-field correlations and limiter counts are screening "
+            "associations, not causal proof or yield estimates."
+        ),
+    }
+
+
 def build_field_actions(fields: pd.DataFrame) -> pd.DataFrame:
     """Attach NDVI/soil ranks, priority tier, and concise recommended action."""
     if fields.empty:
@@ -175,6 +274,7 @@ def build_narrative(
             "headline_cards": [],
             "sections": [],
             "priority_fields": [],
+            "variable_importance": {},
         }
 
     ranked_ndvi = fields.sort_values("peak_ndvi", ascending=False, na_position="last")
@@ -263,7 +363,66 @@ def build_narrative(
         },
     ]
 
+    variable_importance = build_variable_importance(
+        fields, target_row, baseline, year
+    )
+
     sections: list[dict[str, Any]] = []
+
+    # 0. What mattered most: explicit variable-importance synthesis.
+    importance_bullets: list[str] = []
+    associations = variable_importance["associations_with_peak_ndvi"]
+    if associations:
+        association_text = ", ".join(
+            f"{item['variable']} (r = {item['pearson_r']:+.2f}, n = {item['n_fields']})"
+            for item in associations[:3]
+        )
+        importance_bullets.append(
+            f"Strongest field-level associations with {year} peak NDVI: "
+            + association_text
+            + ". Ranked by absolute Pearson correlation; treat as screening clues."
+        )
+    limiter = variable_importance["most_common_limiting_component"]
+    if limiter["component"] != "n/a":
+        importance_bullets.append(
+            f"Most frequent soil constraint: {limiter['component']} "
+            f"({limiter['fields']} of {limiter['field_count']} fields), which connects "
+            "the soil limitation to the canopy and soil priority ranks."
+        )
+    importance_bullets.append(
+        f"Weather backdrop: season precipitation averaged {_number(precip, 0)} mm "
+        f"({_signed(precip_pct, 0, '%')} vs baseline) with {_number(gdd, 0)} GDD "
+        f"({_signed(gdd_anom, 0)} vs baseline) and {_number(extreme_heat, 1)} "
+        f"extreme-heat days vs {_number(extreme_base, 1)} in the baseline."
+    )
+    bottom_count = max(1, round(len(fields) * 0.3))
+    lowest_fields = ranked_ndvi.tail(bottom_count)
+    if not lowest_fields.empty:
+        lowest_names = ", ".join(
+            f"{row['field_slug']} ({row.get('crop_name', 'crop n/a')}, "
+            f"{_number(row.get('peak_ndvi'), 2)})"
+            for _, row in lowest_fields.iterrows()
+        )
+        importance_bullets.append(
+            "Lowest-NDVI fields to cross-check first: " + lowest_names
+            + "; compare their soil, moisture, and weather flags before acting."
+        )
+    importance_bullets.append(variable_importance["caveat"])
+    leading_phrase = ", ".join(
+        item["variable"] for item in variable_importance["leading_variables"][:3]
+    ) or "canopy, weather, and soil signals"
+    sections.append(
+        {
+            "title": f"What mattered most in {year}",
+            "paragraph": (
+                f"In {year}, the leading screening signals were {leading_phrase}. "
+                "Canopy vigour plus these soil and weather signals should be read "
+                "together as first-pass filters, not as a yield model: crop mix and "
+                "sparse scene cadence can also shape the pattern."
+            ),
+            "bullets": importance_bullets,
+        }
+    )
 
     # 1. Canopy and crop performance.
     performance_bullets = [
@@ -478,4 +637,5 @@ def build_narrative(
         "headline_cards": headline_cards,
         "sections": sections,
         "priority_fields": priority_fields,
+        "variable_importance": variable_importance,
     }

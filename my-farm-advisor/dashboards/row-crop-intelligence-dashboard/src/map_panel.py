@@ -145,8 +145,11 @@ def build_payload(
         if not isinstance(geometry, dict):
             continue
         feature_id = str(props.get("field_id", ""))
+        farm_slug = str(props.get("farm_slug", "") or "")
         if feature_id:
             geometry_by_id[feature_id] = geometry
+            if farm_slug:
+                geometry_by_id[f"{farm_slug}:{feature_id}"] = geometry
 
     payload_fields: list[dict[str, Any]] = []
     for _, row in fields.iterrows():
@@ -154,13 +157,22 @@ def build_payload(
         boundary_id = str(
             row.get("boundary_id", "") or row.get("field_id", "") or slug
         )
-        geometry = geometry_by_id.get(boundary_id) or geometry_by_id.get(slug)
+        farm_slug = str(row.get("farm_slug", "") or "")
+        candidates = []
+        if farm_slug:
+            candidates.append(f"{farm_slug}:{boundary_id}")
+        candidates.extend([boundary_id, slug])
+        geometry = next(
+            (geometry_by_id[key] for key in candidates if key in geometry_by_id),
+            None,
+        )
         if geometry is None:
             continue
         payload_fields.append(
             {
                 "id": boundary_id,
                 "slug": slug,
+                "farm_slug": farm_slug,
                 "crop": str(row.get("crop_name", "Unknown") or "Unknown"),
                 "area_acres": _safe_number(row.get("area_acres")),
                 "crop_purity_pct": _safe_number(row.get("crop_purity_pct")),

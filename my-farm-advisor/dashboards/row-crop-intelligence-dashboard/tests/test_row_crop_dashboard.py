@@ -387,6 +387,14 @@ class NarrativeTests(unittest.TestCase):
         self.assertIn("1 Corn", perf["paragraph"])
         self.assertIn("2023", perf["paragraph"])
         self.assertIn("priority_fields", payload)
+        importance = next(
+            section
+            for section in payload["sections"]
+            if section["title"].startswith("What mattered most")
+        )
+        self.assertTrue(importance["bullets"])
+        self.assertIn("variable_importance", payload)
+        self.assertIn("associations_with_peak_ndvi", payload["variable_importance"])
 
 
 class PlottingTests(unittest.TestCase):
@@ -521,6 +529,185 @@ class PlottingTests(unittest.TestCase):
         )
         fig = plotting.precip_cumulative_figure(cumulative, 2023)
         self.assertEqual(len(fig.data), 4)
+
+
+class GrowerAggregationTests(unittest.TestCase):
+    def _write_farm(
+        self,
+        root: Path,
+        grower: str,
+        farm: str,
+        field_id: str,
+        field_slug: str,
+    ) -> None:
+        import rasterio
+        from rasterio.transform import from_origin
+
+        farm_root = root / "growers" / grower / "farms" / farm
+        (farm_root / "boundary").mkdir(parents=True)
+        (farm_root / "manifests").mkdir(parents=True)
+        tables = farm_root / "derived" / "tables"
+        tables.mkdir(parents=True)
+        field_root = farm_root / "fields" / field_slug
+        sentinel_dir = field_root / "satellite" / "sentinel" / "2023" / "sentinel_20230701"
+        sentinel_dir.mkdir(parents=True)
+        ndvi_rel = (
+            f"growers/{grower}/farms/{farm}/fields/{field_slug}"
+            "/satellite/sentinel/2023/sentinel_20230701/sentinel_20230701_ndvi.tif"
+        )
+        ndvi_path = root / ndvi_rel
+        with rasterio.open(
+            ndvi_path,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=2,
+            count=1,
+            dtype="float32",
+            crs="EPSG:4326",
+            transform=from_origin(-94.0, 43.01, 0.001, 0.001),
+        ) as target:
+            target.write(np.full((1, 2, 2), 0.6, dtype="float32"))
+        (field_root / "satellite" / "sentinel" / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "field_id": field_id,
+                    "field_slug": field_slug,
+                    "years": [
+                        {
+                            "year": 2023,
+                            "scenes": [
+                                {
+                                    "scene_id": "test-scene",
+                                    "scene_date": "2023-07-01",
+                                    "cloud_cover": 0.0,
+                                    "ndvi_tif": ndvi_rel,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (farm_root / "manifests" / "field-inventory.csv").write_text(
+            "field_id,field_slug\n" + f"{field_id},{field_slug}\n",
+            encoding="utf-8",
+        )
+        (farm_root / "boundary" / "field_boundaries.geojson").write_text(
+            json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "type": "Feature",
+                            "properties": {
+                                "field_id": field_id,
+                                "area_acres": 100.0,
+                                "county": "Kossuth",
+                                "state": "IA",
+                                "country": "US",
+                            },
+                            "geometry": {
+                                "type": "Polygon",
+                                "coordinates": [
+                                    [
+                                        [-94.0, 43.0],
+                                        [-93.99, 43.0],
+                                        [-93.99, 43.01],
+                                        [-94.0, 43.0],
+                                    ]
+                                ],
+                            },
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (tables / f"{farm}_ssurgo_summary.csv").write_text(
+            "field_id,avg_om_pct,avg_ph,total_aws_inches,avg_cec,avg_clay_pct,"
+            "avg_sand_pct,dominant_soil,drainage_class,soil_source,erosion_risk\n"
+            f"{field_id},5.0,6.8,7.0,22.0,25.0,32.0,Webster,Poorly drained,ssurgo,moderate\n",
+            encoding="utf-8",
+        )
+        (tables / f"{farm}_dem_summary.csv").write_text(
+            "field_id,field_slug,conditioning_status,slope_percent_p50\n"
+            f"{field_id},{field_slug},skipped_backend_unavailable,2.0\n",
+            encoding="utf-8",
+        )
+        dates = pd.date_range("2023-01-01", "2023-12-31", freq="D")
+        weather = pd.DataFrame(
+            {
+                "field_id": field_id,
+                "date": dates.strftime("%Y-%m-%d"),
+                "T2M": 18.0,
+                "T2M_MAX": 27.0,
+                "T2M_MIN": 12.0,
+                "PRECTOTCORR": 1.0,
+            }
+        )
+        weather.to_csv(
+            tables / f"{farm}_weather_2021_2025.csv", index=False
+        )
+        (tables / f"{farm}_cdl_2023_full_composition.csv").write_text(
+            "field_id,year,crop_code,crop_name,pixel_count,pct\n"
+            f"{field_id},2023,5,Soybeans,900,98.0\n",
+            encoding="utf-8",
+        )
+
+    def test_multi_farm_grower_aggregates_all_fields_with_unique_keys(self) -> None:
+        with self.subTest("two farms with colliding field slugs"):
+            import tempfile
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self._write_farm(root, "grower-a", "farm-1", "f1-001", "ia-r1")
+                self._write_farm(root, "grower-a", "farm-2", "f2-001", "ia-r1")
+                params = row_crop_dashboard.DashboardParams(
+                    data_root=root,
+                    grower_slug="grower-a",
+                    farm_slug=None,
+                    year=2023,
+                )
+                prepared = row_crop_dashboard.prepare(params)
+                self.assertEqual(len(prepared.inputs.farms), 2)
+                self.assertEqual(list(prepared.inputs.farm_slugs), ["farm-1", "farm-2"])
+                self.assertEqual(
+                    list(prepared.fields["field_slug"]),
+                    ["farm-1/ia-r1", "farm-2/ia-r1"],
+                )
+                self.assertEqual(list(prepared.fields["farm_slug"]), ["farm-1", "farm-2"])
+                self.assertEqual(prepared.coverage["farm_count"], 2)
+                self.assertEqual(prepared.coverage["field_count"], 2)
+                self.assertEqual(len(prepared.boundaries["features"]), 2)
+                self.assertEqual(
+                    sorted(
+                        feature["properties"]["farm_slug"]
+                        for feature in prepared.boundaries["features"]
+                    ),
+                    ["farm-1", "farm-2"],
+                )
+                titles = [section["title"] for section in prepared.narrative["sections"]]
+                self.assertIn("What mattered most in 2023", titles)
+                self.assertIn("variable_importance", prepared.narrative)
+
+    def test_single_farm_selection_keeps_unprefixed_slugs(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_farm(root, "grower-a", "farm-1", "f1-001", "ia-r1")
+            self._write_farm(root, "grower-a", "farm-2", "f2-001", "ia-r1")
+            params = row_crop_dashboard.DashboardParams(
+                data_root=root,
+                grower_slug="grower-a",
+                farm_slug="farm-1",
+                year=2023,
+            )
+            prepared = row_crop_dashboard.prepare(params)
+            self.assertEqual(list(prepared.inputs.farm_slugs), ["farm-1"])
+            self.assertEqual(list(prepared.fields["field_slug"]), ["ia-r1"])
 
 
 class BuildHtmlTests(unittest.TestCase):

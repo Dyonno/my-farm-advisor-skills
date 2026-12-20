@@ -7,7 +7,7 @@ workflow can be imported and tested with an explicit runtime root.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +57,44 @@ class DashboardInputs:
     @property
     def baseline_years(self) -> tuple[int, ...]:
         return tuple(range(self.baseline_start, self.baseline_end + 1))
+
+
+@dataclass(frozen=True)
+class GrowerInputs:
+    """Resolved per-farm inputs for grower-level dashboard runs.
+
+    Each entry in ``farms`` is a fully resolved :class:`DashboardInputs` whose
+    field slugs are globally unique across the grower (prefixed with the farm
+    slug when the grower has more than one farm). Single-farm growers keep
+    their original field slugs unchanged.
+    """
+
+    data_root: Path
+    grower_slug: str
+    year: int
+    baseline_start: int
+    baseline_end: int
+    farms: tuple[DashboardInputs, ...]
+    requested_farm_slug: str | None = None
+
+    @property
+    def baseline_years(self) -> tuple[int, ...]:
+        return tuple(range(self.baseline_start, self.baseline_end + 1))
+
+    @property
+    def farm_slugs(self) -> tuple[str, ...]:
+        return tuple(farm.farm_slug for farm in self.farms)
+
+    @property
+    def field_slugs(self) -> tuple[str, ...]:
+        return tuple(slug for farm in self.farms for slug in farm.field_slugs)
+
+    @property
+    def field_roots(self) -> dict[str, Path]:
+        roots: dict[str, Path] = {}
+        for farm in self.farms:
+            roots.update(farm.field_roots)
+        return roots
 
 
 def _first_existing(paths: list[Path]) -> Path | None:
@@ -189,6 +227,88 @@ def resolve_inputs(
         field_slugs=tuple(field_slugs),
         field_roots=field_roots,
         field_id_to_slug=id_to_slug,
+    )
+
+
+def discover_farm_slugs(data_root: str | Path, grower_slug: str) -> list[str]:
+    """Return sorted farm slugs found under a grower in the runtime tree."""
+    farms_dir = (
+        Path(data_root).expanduser().resolve()
+        / "growers"
+        / grower_slug
+        / "farms"
+    )
+    if not farms_dir.exists():
+        raise FileNotFoundError(f"Grower farms directory not found: {farms_dir}")
+    slugs = sorted(path.name for path in farms_dir.iterdir() if path.is_dir())
+    if not slugs:
+        raise ValueError(f"No farms found for grower {grower_slug} under {farms_dir}")
+    return slugs
+
+
+def _scope_farm_inputs(
+    farm_inputs: DashboardInputs, farm_slug: str
+) -> DashboardInputs:
+    """Prefix field slugs with the farm slug so multi-farm keys stay unique."""
+    def scoped(slug: str) -> str:
+        return f"{farm_slug}/{slug}"
+
+    mapping: dict[str, str] = {}
+    for key, value in farm_inputs.field_id_to_slug.items():
+        mapping[key] = scoped(value)
+        mapping[value] = scoped(value)
+    return replace(
+        farm_inputs,
+        field_slugs=tuple(scoped(slug) for slug in farm_inputs.field_slugs),
+        field_roots={
+            scoped(slug): root for slug, root in farm_inputs.field_roots.items()
+        },
+        field_id_to_slug=mapping,
+    )
+
+
+def resolve_grower_inputs(
+    data_root: str | Path,
+    grower_slug: str,
+    year: int,
+    farm_slug: str | None = None,
+    baseline_start: int = 2021,
+    baseline_end: int = 2025,
+) -> GrowerInputs:
+    """Resolve all farms (or one selected farm) for a grower-year run.
+
+    With ``farm_slug`` omitted, every discovered farm under the grower is
+    included so the dashboard covers all fields the grower operates.
+    """
+    data_root_path = Path(data_root).expanduser().resolve()
+    if baseline_start > baseline_end:
+        raise ValueError("baseline_start must be <= baseline_end")
+    if farm_slug:
+        farm_slugs = [farm_slug]
+    else:
+        farm_slugs = discover_farm_slugs(data_root_path, grower_slug)
+    prefix = len(farm_slugs) > 1
+    farms: list[DashboardInputs] = []
+    for slug in farm_slugs:
+        farm_inputs = resolve_inputs(
+            data_root=data_root_path,
+            grower_slug=grower_slug,
+            farm_slug=slug,
+            year=year,
+            baseline_start=baseline_start,
+            baseline_end=baseline_end,
+        )
+        if prefix:
+            farm_inputs = _scope_farm_inputs(farm_inputs, slug)
+        farms.append(farm_inputs)
+    return GrowerInputs(
+        data_root=data_root_path,
+        grower_slug=grower_slug,
+        year=int(year),
+        baseline_start=baseline_start,
+        baseline_end=baseline_end,
+        farms=tuple(farms),
+        requested_farm_slug=farm_slug,
     )
 
 

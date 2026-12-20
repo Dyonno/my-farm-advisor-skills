@@ -273,6 +273,7 @@ The umbrella entrypoint is [`SKILL.md`](SKILL.md). From there, the skill routes 
 | ---------------- | ---------------------------------------------------------------------- | -------------------------------------------------------- |
 | Admin            | Geospatial administration and interactive map workflows                | [`admin/INDEX.md`](admin/INDEX.md)                       |
 | Data Sources     | Canonical rebuilds, data pipelines, and farm intelligence reporting    | [`data-sources/INDEX.md`](data-sources/INDEX.md)         |
+| Dashboards       | Reusable field-year and grower-level interactive dashboard workflows    | [`dashboards/INDEX.md`](dashboards/INDEX.md)             |
 | EDA              | Exploratory analysis, comparisons, correlations, and time-series views | [`eda/INDEX.md`](eda/INDEX.md)                           |
 | Field Management | Boundaries, field sampling, and headlands workflows                    | [`field-management/INDEX.md`](field-management/INDEX.md) |
 | Imagery          | Landsat and Sentinel-2 workflows for vegetation and scene analysis     | [`imagery/INDEX.md`](imagery/INDEX.md)                   |
@@ -280,6 +281,40 @@ The umbrella entrypoint is [`SKILL.md`](SKILL.md). From there, the skill routes 
 | Terrain          | DEM source policy, elevation provenance, and terrain derivatives       | [`terrain/INDEX.md`](terrain/INDEX.md)                   |
 | Strategy         | Crop strategy and maturity planning workflows                          | [`strategy/INDEX.md`](strategy/INDEX.md)                 |
 | Weather          | NASA POWER weather ingestion and downstream weather analysis           | [`weather/INDEX.md`](weather/INDEX.md)                   |
+
+## Dashboards
+
+The [Dashboards](dashboards/INDEX.md) area builds interactive, presentation-ready views:
+
+- **Field-Year Dashboard** ([README](dashboards/field-year-dashboard/README.md)): one field-year on a shared daily axis with Sentinel NDVI, precipitation, temperature extremes, and cumulative GDD.
+- **Row Crop Intelligence Dashboard** ([README](dashboards/row-crop-intelligence-dashboard/README.md), [GUIDE](dashboards/row-crop-intelligence-dashboard/GUIDE.md)): all fields across every discovered farm under a grower, with a full-bleed field map, 2023 NDVI curves/ranking, 2021–2025 weather baseline, transparent Soil Health Score, crop history, variable-importance synthesis, and priority actions.
+
+Run the Row Crop Intelligence dashboard from the repository root with the runtime configured (`plotly>=5.18` is installed into the runtime venv by the installer):
+
+```bash
+export DATA_PIPELINE_DATA_ROOT=/absolute/runtime/root
+
+# Render all farms discovered under the grower.
+"${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" \
+  my-farm-advisor/data-pipeline/src/scripts/run_row_crop_dashboard.py \
+  --grower ia-demo-grower --year 2023
+
+# Inspect resolved farms, coverage, and warnings without writing.
+"${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" \
+  my-farm-advisor/data-pipeline/src/scripts/run_row_crop_dashboard.py \
+  --grower ia-demo-grower --year 2023 --dry-run
+
+# Optional: restrict the run to one farm.
+"${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" \
+  my-farm-advisor/data-pipeline/src/scripts/run_row_crop_dashboard.py \
+  --grower ia-demo-grower --farm ia-demo-farm --year 2023
+```
+
+Outputs are written under
+`${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/row-crop-intelligence/<grower>/<year>/`
+(interactive HTML, supporting CSVs, and `manifest.json`) and stay out of Git. Runtime prerequisites, ingest/backfill
+commands, tests, and limitations are documented in the dashboard
+[README](dashboards/row-crop-intelligence-dashboard/README.md).
 
 ## Typical Workflow
 
