@@ -314,7 +314,11 @@ Outputs are written under
 `${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/row-crop-intelligence/<grower>/<year>/`
 (interactive HTML, supporting CSVs, and `manifest.json`) and stay out of Git. Runtime prerequisites, ingest/backfill
 commands, tests, and limitations are documented in the dashboard
-[README](dashboards/row-crop-intelligence-dashboard/README.md).
+[README](dashboards/row-crop-intelligence-dashboard/README.md); the full
+write-up is in
+[`Supplementary Dashboard Info.md`](../Supplementary%20Dashboard%20Info.md) and
+the AI usage record is in [`AI_USAGE.md`](../AI_USAGE.md). The dashboard is
+hosted at <https://dashboard.renfrewgrazing.com> (private, Cloudflare Access).
 
 ## Typical Workflow
 

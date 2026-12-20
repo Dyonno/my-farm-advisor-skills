@@ -501,7 +501,7 @@ geneticist — gets both without us choosing their agent harness for them.
 | --- | --- | --- |
 | Admin | [`admin/INDEX.md`](my-farm-advisor/admin/INDEX.md) | Geoadmin workflows and interactive maps |
 | Data sources | [`data-sources/INDEX.md`](my-farm-advisor/data-sources/INDEX.md) | Data rebuilds, deterministic pipeline runs, intelligence reporting |
-| Dashboards | [`dashboards/INDEX.md`](my-farm-advisor/dashboards/INDEX.md) | Aligned one-field-year NDVI, weather, and GDD views |
+| Dashboards | [`dashboards/INDEX.md`](my-farm-advisor/dashboards/INDEX.md) | Aligned field-year NDVI/weather views and the grower-level Row Crop Intelligence dashboard |
 | EDA | [`eda/INDEX.md`](my-farm-advisor/eda/INDEX.md) | Exploration, comparisons, correlations, visualization, time series |
 | Field management | [`field-management/INDEX.md`](my-farm-advisor/field-management/INDEX.md) | Boundaries, CSB sampling, headlands |
 | Imagery | [`imagery/INDEX.md`](my-farm-advisor/imagery/INDEX.md) | Landsat and Sentinel-2 workflows |
@@ -560,6 +560,54 @@ is interpolation for display only; weather is a NASA POWER grid cell, not an
 on-field sensor; GDD is air-temperature based and not crop-specific; CDL
 confirms a label, not management or yield; and the demo field-level CDL tables
 end in 2023.
+
+#### Row Crop Intelligence dashboard subskill (Final Project)
+
+`row-crop-intelligence-dashboard` is the reusable grower-level dashboard skill
+under My Farm Advisor. It lives at
+[`dashboards/row-crop-intelligence-dashboard/`](my-farm-advisor/dashboards/row-crop-intelligence-dashboard/README.md)
+and is hosted at <https://dashboard.renfrewgrazing.com> (private, Cloudflare
+Access email + PIN gated).
+
+It discovers every farm under a grower and integrates all of that grower's
+fields into one interactive Plotly page: a full-bleed SVG field map over Esri
+World Imagery with five metric layers, seven exploratory/climate/soil charts,
+analytic and raw soil tables, a five-year growing-season weather baseline
+(2021–2025, fixed April 1–October 31), USDA CDL crop history, a transparent
+0–100 Soil Health Score, an explicit **What mattered most** variable-importance
+synthesis, and a field scorecard with priority actions. By default it analyzes
+the IA grower (`ia-demo-grower`): 10 fields on `ia-demo-farm`, 6,409.2 acres,
+for analysis year 2023. A `--farm` flag optionally restricts a run to one farm.
+
+Run from the repository root after the runtime is installed and the IA layers
+are available (`plotly>=5.18` is installed into the runtime venv by the
+installer):
+
+```bash
+export DATA_PIPELINE_DATA_ROOT=/absolute/runtime/root
+
+# Dry-run: show discovered farms, coverage, and warnings without writing.
+"${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" \
+  my-farm-advisor/data-pipeline/src/scripts/run_row_crop_dashboard.py \
+  --grower ia-demo-grower --year 2023 --dry-run
+
+# Render the dashboard and supporting CSVs/manifest under the runtime root.
+"${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" \
+  my-farm-advisor/data-pipeline/src/scripts/run_row_crop_dashboard.py \
+  --grower ia-demo-grower --year 2023
+```
+
+Outputs are written to
+`${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/row-crop-intelligence/<grower>/<year>/`
+(interactive HTML, seven supporting CSVs, and `manifest.json`) and stay out of
+Git. The 2023 IA run reports 10/10 fields with full layers, 80 usable 2023
+Sentinel scenes (1 low-valid scene excluded), average peak NDVI 0.638, average
+Soil Health Score 79.3/100, and season weather 509 mm precipitation / 1,956 GDD.
+
+Full project write-up, dataset description, dashboard explanation, analytical
+interpretation, methods, and limitations:
+[`Supplementary Dashboard Info.md`](Supplementary%20Dashboard%20Info.md). AI use
+and verification record: [`AI_USAGE.md`](AI_USAGE.md).
 
 ### 🌱 My Farm Breeding Trial Management
 

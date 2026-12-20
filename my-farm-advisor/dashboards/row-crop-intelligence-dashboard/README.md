@@ -17,6 +17,12 @@ Imagery basemap tiles load at view time) plus supporting CSV tables and a
 - Where are the soil and terrain constraints across the grower's fields?
 - Which fields deserve scouting or soil-building attention first?
 
+Project write-up, dataset description, analytical interpretation, and
+limitations: [`Supplementary Dashboard Info.md`](../../../Supplementary%20Dashboard%20Info.md).
+AI usage and verification record: [`AI_USAGE.md`](../../../AI_USAGE.md).
+Hosted dashboard: <https://dashboard.renfrewgrazing.com> (private, Cloudflare
+Access email + PIN gated).
+
 ## Layout
 
 ```text
