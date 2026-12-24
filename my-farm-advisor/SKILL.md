@@ -30,6 +30,7 @@ Open the subtree index that matches the request:
 
 - [Admin](admin/INDEX.md)
 - [Data Sources](data-sources/INDEX.md)
+- [Dashboards](dashboards/INDEX.md)
 - [EDA](eda/INDEX.md)
 - [Field Management](field-management/INDEX.md)
 - [Imagery](imagery/INDEX.md)
@@ -48,6 +49,7 @@ Open the subtree index that matches the request:
   [references/non-us-soil-sources.md](references/non-us-soil-sources.md)). No silent cross-border fills.
 - Use **Terrain** for DEM source policy, elevation provenance, and terrain derivatives.
 - Use **EDA** for exploration, comparisons, correlations, visualization, and time series.
+- Use **Dashboards** for reusable interactive views: one aligned field-year chart set, or the grower-level Row Crop Intelligence investigation covering every field across all farms under a grower in three views (Farm overview, Field investigation, Relationship analysis) with four reference indicators, materiality priorities, crop-relative canopy, paired spatial maps, field-linked weather timeline, soil comparison chart, guardrailed relationships, H1–H4 matrix, and one-click Methodology/Detailed data dialogs.
 - Use **Data Sources** for canonical data rebuilds and farm-level intelligence reporting.
 - Use **Strategy** for maturity planning and crop-strategy decisions.
 - Use **Weather** for NASA POWER weather acquisition and downstream farm weather analysis.

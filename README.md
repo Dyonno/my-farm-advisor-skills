@@ -501,6 +501,7 @@ geneticist — gets both without us choosing their agent harness for them.
 | --- | --- | --- |
 | Admin | [`admin/INDEX.md`](my-farm-advisor/admin/INDEX.md) | Geoadmin workflows and interactive maps |
 | Data sources | [`data-sources/INDEX.md`](my-farm-advisor/data-sources/INDEX.md) | Data rebuilds, deterministic pipeline runs, intelligence reporting |
+| Dashboards | [`dashboards/INDEX.md`](my-farm-advisor/dashboards/INDEX.md) | Aligned field-year NDVI/weather views and the grower-level Row Crop Intelligence dashboard |
 | EDA | [`eda/INDEX.md`](my-farm-advisor/eda/INDEX.md) | Exploration, comparisons, correlations, visualization, time series |
 | Field management | [`field-management/INDEX.md`](my-farm-advisor/field-management/INDEX.md) | Boundaries, CSB sampling, headlands |
 | Imagery | [`imagery/INDEX.md`](my-farm-advisor/imagery/INDEX.md) | Landsat and Sentinel-2 workflows |
@@ -508,6 +509,127 @@ geneticist — gets both without us choosing their agent harness for them.
 | Strategy | [`strategy/INDEX.md`](my-farm-advisor/strategy/INDEX.md) | Crop strategy and maturity planning |
 | Weather | [`weather/INDEX.md`](my-farm-advisor/weather/INDEX.md) | NASA POWER weather and derived analysis |
 | Data pipeline | [`data-pipeline/README.md`](my-farm-advisor/data-pipeline/README.md) | Country-aware ingest, per-field rendering, runtime management |
+
+#### Field-level EDA subskill
+
+`field-eda` is the reusable field-level EDA workflow under My Farm Advisor. It
+lives at [`eda/field-eda/`](my-farm-advisor/eda/field-eda/) and compares field
+boundaries, CDL crop history, and NASA POWER weather across fields, field-years,
+and growers. A run writes static CSV tables, PNG figures, and a JSON manifest to
+`${DATA_PIPELINE_DATA_ROOT}/data-pipeline/eda/field-eda/`.
+
+The one-time Assignment 2 report assembled from that run is committed at
+[`reports/assignment-2-field-eda/field-eda-report.pdf`](reports/assignment-2-field-eda/field-eda-report.pdf),
+with build notes and the report builder in the same folder.
+
+#### Field-year dashboard subskill (Assignment 3)
+
+`field-year-dashboard` is the reusable one-field-year dashboard workflow under
+My Farm Advisor. It lives at
+[`dashboards/field-year-dashboard/`](my-farm-advisor/dashboards/field-year-dashboard/)
+and aligns Sentinel-2 NDVI, daily NASA POWER weather, and USDA CDL crop
+composition on one shared date axis: 01 NDVI, 02 daily and 7-day precipitation,
+03 daily mean/min-max temperature with 0/30/35 °C extremes, and 04 cumulative
+GDD (base 10 °C, cap 30 °C). Headline events and data checks are numbered in a
+sidebar; every event, threshold, input hash, and limitation is recorded in
+`manifest.json`.
+
+Inputs are the field's Sentinel manifest and NDVI rasters, its
+`weather/daily_weather.csv`, the farm-year CDL table, and the optional
+`ndvi_year_crop_join.csv`. The example is `ia-r3` / 2021 soybeans (98.62% CDL,
+join agrees), with 9 NDVI scenes, 365 weather days, a frost-free season of
+April 22–October 23, 1,909 GDD, and 482 mm precipitation. The committed image is
+[`reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png`](reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png).
+Dashboard image path relative to `data-pipeline/`:
+`dashboards/field-year-dashboard/ia-r3/2021/ia-r3_2021_dashboard.png`.
+
+![ia-r3 2021 field-year dashboard](reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png)
+
+Rerun from the repository root:
+
+```bash
+DATA_PIPELINE_DATA_ROOT=/path/to/my-farm-advisor-runtime \
+  /path/to/my-farm-advisor-runtime/data-pipeline/.venv/bin/python \
+  my-farm-advisor/data-pipeline/src/scripts/run_field_dashboard.py \
+  --field ia-r3 --year 2021 \
+  --output reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png
+```
+
+Known limitations: Sentinel NDVI is a sparse scene series, and the dashed line
+is interpolation for display only; weather is a NASA POWER grid cell, not an
+on-field sensor; GDD is air-temperature based and not crop-specific; CDL
+confirms a label, not management or yield; and the demo field-level CDL tables
+end in 2023.
+
+#### Row Crop Intelligence dashboard subskill (Final Project)
+
+`row-crop-intelligence-dashboard` is the reusable grower-level dashboard skill
+under My Farm Advisor. It lives at
+[`dashboards/row-crop-intelligence-dashboard/`](my-farm-advisor/dashboards/row-crop-intelligence-dashboard/README.md)
+and is hosted at <https://dashboard.renfrewgrazing.com> (private, Cloudflare
+Access, email + one-time PIN gated). Authorised instructor emails are on the
+Access allow policy—enter an authorised email at the sign-in page to receive a
+PIN. The generated self-contained HTML file is the offline fallback.
+
+It discovers every farm under a grower and integrates all of that grower's
+fields into one interactive Plotly investigation with three views. **Farm
+overview** answers “Where should I look?” with four reference indicators
+(rainfall, extreme-heat days, peak canopy, imagery confidence), an
+investigation-priority map, a crop-relative diverging comparison with the
+low-confidence field clipped/hatched, and a short priority table using
+materiality rules (Verify / Priority / Concern / Positive). **Field
+investigation** answers “What’s happening here?” with a field selector, four
+metrics, paired within-field canopy/persistent-low maps, a full-width
+NDVI/rainfall/temperature timeline, soil comparisons vs farm median with target
+bands, and one short recommended action. **Relationship analysis** answers
+“What might explain it?” with a guardrailed scatter, compact evidence strip and
+evidence status, and an interactive H1–H4 hypothesis matrix. Methodology,
+formulas, thresholds, sample rules, sources and identifiers sit behind a
+one-click dialog; full tables, detailed recommendation categories and nine
+supporting charts sit behind a Detailed data dialog. A crop selector links all
+views; Corn is descriptive only (n=3). Soil Health Score remains a transparent
+0–100 weighted index; correlations require ≥6 complete pairs; and all numbers
+are written to 12 supporting CSVs and `manifest.json`. By default it analyzes
+the IA grower (`ia-demo-grower`): 10 fields on `ia-demo-farm`, 6,409.2 acres,
+analysis year 2023, with spatial persistence on 8/10 fields, H1 Unsupported,
+H2–H4 Partially supported, and overview priorities `ia-r2` Verify, `ia-r9`
+Priority, `ia-r10` Concern and `ia-r5` Positive benchmark. A `--farm` flag
+optionally restricts a run to one farm.
+
+Run from the repository root after the runtime is installed and the IA layers
+are available (`plotly>=5.18` is installed into the runtime venv by the
+installer):
+
+```bash
+export DATA_PIPELINE_DATA_ROOT=/absolute/runtime/root
+
+# Dry-run: show discovered farms, coverage, and warnings without writing.
+"${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" \
+  my-farm-advisor/data-pipeline/src/scripts/run_row_crop_dashboard.py \
+  --grower ia-demo-grower --year 2023 --dry-run
+
+# Render the dashboard and supporting CSVs/manifest under the runtime root.
+"${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" \
+  my-farm-advisor/data-pipeline/src/scripts/run_row_crop_dashboard.py \
+  --grower ia-demo-grower --year 2023
+```
+
+Outputs are written to
+`${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/row-crop-intelligence/<grower>/<year>/`
+(interactive HTML, 12 supporting CSVs, and `manifest.json`) and stay out of
+Git. The 2023 IA run reports 80 usable 2023 Sentinel scenes (1 low-valid scene
+excluded), average peak NDVI 0.638, average Soil Health Score 79.3/100, season
+weather 509 mm precipitation / 1,956 GDD, spatial persistence on 8/10 fields,
+and 3 distinct weather profiles. H1 is Unsupported; H2, H3, and H4 are
+Partially supported. Low-confidence `ia-r2` has post-peak decline and
+persistence suppressed at source. Materiality validation (no peak-only flags
+for near-median fields and strict/loose sensitivity change sets) is recorded in
+`manifest.json`.
+
+Full project write-up, dataset description, dashboard explanation, analytical
+interpretation, methods, and limitations:
+[`Supplementary Dashboard Info.md`](Supplementary%20Dashboard%20Info.md). AI use
+and verification record: [`AI_USAGE.md`](AI_USAGE.md).
 
 ### 🌱 My Farm Breeding Trial Management
 
