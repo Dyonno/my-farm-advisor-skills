@@ -9,40 +9,23 @@ one grower and one analysis year:
 > 2023 season relate to canopy development — and what should be investigated
 > first?**
 
-It is an evidence-building tool, not a yield predictor. It tests explicit
-hypotheses, reports confidence, separates score accounting from production
-claims, and turns the result into field-specific next checks.
+It is an evidence-building tool, not a yield predictor. The presentation is
+built around **show, don’t tell** and **progressive disclosure**:
+
+1. **Overview** — a farmer should understand the season and identify priority
+   fields in about 15–30 seconds: four indicators, a priority map, a
+   crop-relative comparison and a short priority table.
+2. **Investigation** — an agronomist selects one field: paired spatial maps,
+   an integrated weather timeline, soil comparisons and one short recommended
+   action.
+3. **Evidence** — a relationship scatter with a compact evidence strip and a
+   hypothesis matrix; statistical details are expandable.
+4. **Methodology** — formulas, thresholds, sample rules, sources and dataset
+   details live in a dialog behind one click, with a separate **Detailed data**
+   dialog for tables and supporting charts.
 
 By default every farm under `growers/<grower>/farms/` is discovered and all of
-their fields are analyzed together (pass `--farm` to restrict to one farm). The
-page is organised as a five-section investigation plus an executive brief and
-methodology appendix:
-
-1. Header, KPI band, and **executive brief** answering What happened? / What
-   might explain it? / How confident are we? / What should be investigated
-   next?, followed by four explicit hypothesis cards (H1–H4).
-2. **01 / Farm overview** — field-boundary map with selectable metric layers,
-   interpretation, and the crop-relative field portfolio scorecard.
-3. **02 / Crop performance and variability** — NDVI curves, crop-relative
-   deviation, CDL history, within-field variability, chronic vs stress-induced
-   low-canopy area, canopy metrics with observation confidence, and the
-   field-linked spatial pattern explorer.
-4. **03 / Environmental influences** — field-linked NDVI/rainfall/temperature
-   timeline, the H3 weather-timing verdict, seasonal precipitation/GDD,
-   cumulative precipitation, and the 5-year baseline table.
-5. **04 / Soil constraints and relationships** — largest soil score limitation,
-   score limitation vs production constraint, weighted soil components,
-   formula, relationship explorer with sample-size guardrails, sensitivity
-   findings, and the raw soil-input table.
-6. **05 / Management priorities** — Production investigation, Soil score
-   limitation, Potential production constraint, and Data verification lists,
-   plus the field-level action sequence and "Recommended investigation by
-   field".
-7. Expandable **Methodology, sample rules & data notes** and limitations.
-
-The default analysis year is 2023 with a 2021–2025 weather baseline; both are
-CLI options. A crop selector (**All crops / Soybeans / Corn**) filters crop
-rows, map fields, relationship traces, and recommendation counts.
+their fields are analyzed together (pass `--farm` to restrict to one farm).
 
 ## How the inputs are resolved
 
@@ -95,23 +78,21 @@ masked pixels of each raster.
 - **Within-field IQR** (from the spatial module): IQR of the within-field
   median NDVI surface across usable scenes.
 
-### Observation confidence and low-confidence suppression
+### Observation confidence and suppression
 
 Each field receives **High / Medium / Low** observation confidence from a
 0–100 score combining usable scene count (maximum at 8+ scenes), observed
 window span, peak bracketing (scenes both before and after peak), median valid
 pixel coverage, and low-valid exclusions.
 
-Low-confidence fields (e.g. fewer than 5 usable scenes or an unbracketed peak
-at sparse cadence) have post-peak decline, canopy persistence, and related
-persistence metrics **suppressed at source**:
+Low-confidence fields (fewer than 5 usable scenes, or an unbracketed peak at
+sparse cadence) have post-peak decline, canopy persistence, and related
+persistence fields **suppressed at source**:
 `post_peak_metric_status = suppressed_low_confidence`, values NaN, and the
-field is flagged in the canopy table, scorecard, and recommendations. Peak
-NDVI and seasonal integral remain. Low-confidence fields are excluded from
-production-investigation triggers and get a Data verification recommendation
-instead.
+field is flagged. Peak NDVI and seasonal integral remain. Low-confidence fields
+are routed to **Verify** rather than production investigation.
 
-### Crop-relative canopy performance
+### Crop-relative performance
 
 Every field is compared only with fields growing the same dominant CDL crop:
 
@@ -123,35 +104,58 @@ Every field is compared only with fields growing the same dominant CDL crop:
   median / Descriptive only (small corn sample).
 
 Crop-relative peak deviation replaces whole-farm peak ranking as the primary
-canopy comparison. Corn (n=3) is described but never ranked or correlated as a
-crop-specific statistical sample.
+canopy comparison. Corn (n=3) is described but never treated as a crop-specific
+statistical sample.
+
+### Materiality priorities
+
+The overview does not flag a field merely because it is slightly below its
+crop median. Priority classification is centralized in `narrative.py`:
+
+| Category | Colour | Rule |
+| --- | --- | --- |
+| **Verify** | Purple | Low observation confidence or `<5` usable scenes |
+| **Priority** | Red | Persistent low-canopy area `≥15%`, or crop-relative peak `≤−0.05` NDVI, or `≥3` moderate signals |
+| **Concern** | Amber | At least one moderate signal |
+| **Positive benchmark** | Green | Crop-relative peak `≥+0.025` with adequate observation confidence |
+| **Monitor** | Grey | No material trigger; soil-score limitation alone stays in field detail/data |
+
+Moderate signals are:
+
+- crop-relative peak `≤−0.025` NDVI;
+- within-field IQR `≥ same-crop median + 0.05`;
+- post-peak decline `≥ same-crop median + 0.02 NDVI/30 d`;
+- persistent low-canopy area `≥ max(8%, Q75)`.
+
+Low-confidence fields always get **Verify** first. A near-median peak difference
+never triggers a production concern by itself. Thresholds are recorded in
+`manifest.json` (`summaries.materiality_validation`) with a near-median guard
+check and strict/looser sensitivity counts. The overview priority table shows
+all Verify / Priority / Concern fields plus the single top Positive benchmark;
+the full field evidence register lives behind **Detailed data**.
 
 ### Weather and climate baseline
 
-All years use a fixed **April 1 – October 31** season (214 days) so fields,
-years, and growers are comparable. Per field-year:
+All years use a fixed **April 1 – October 31** season (214 days):
 
 - **Precipitation**: `PRECTOTCORR` clipped at zero, summed over the season.
 - **GDD**: daily `clip((T2M_MAX + T2M_MIN) / 2 - 10, 0, 20)`, summed.
-- **Heat days**: days with `T2M_MAX >= 30 °C`.
-- **Extreme heat days**: days with `T2M_MAX >= 35 °C`.
-- **Heavy rain days**: days with precipitation `>= 25 mm`.
+- **Heat days**: days with `T2M_MAX >= 30 °C`; **extreme heat** `>= 35 °C`.
+- **Heavy rain days**: precipitation `>= 25 mm`.
 - **Dry spell**: `>= 7` consecutive observed days with `< 1 mm` rain.
 - **Coverage**: observed season days / 214.
 
 The 30 °C and 35 °C thresholds are **temperature exposure indicators**, not
-crop- or stage-specific heat-stress criteria. Farm-year values are the mean
-across reporting fields. The dashboard compares the target year with both the
-full baseline mean and the **reference excluding the target year** (2021–2025
-baseline; reference excluding 2023 uses 2021, 2022, 2024, 2025). The cumulative
-precipitation chart compares the target year's accumulation from April 1
-against the baseline mean and min–max envelope by season day.
+crop- or stage-specific heat-stress criteria. The overview indicators compare
+2023 with the full 2021–2025 baseline (e.g. rainfall 509 mm vs 617 mm reference;
+extreme-heat days 11.9 vs 5.7). The reference excluding the target year is
+retained in detailed data/methodology and in the H3 interval evidence. The
+cumulative precipitation chart compares the target year's accumulation from
+April 1 against the baseline mean and min–max envelope by season day.
 
 The runtime has only **three distinct seasonal weather profiles** across the
-ten fields, so cross-field weather inference is suppressed
-(`cross_field_weather_inference = suppressed_small_profile_count`). Weather is
-assessed temporally through scene intervals and timelines, not by correlating
-field weather values across fields.
+ten fields, so cross-field weather inference is suppressed; weather is assessed
+temporally through scene intervals and timelines.
 
 ### Spatial structure and persistence
 
@@ -159,29 +163,25 @@ field weather values across fields.
 whose usable target-year scenes share the same raster grid (width, height, CRS,
 and affine transform):
 
-- Per scene: `spatial_median_ndvi`, `spatial_p10_ndvi`, `spatial_p90_ndvi`,
-  `spatial_iqr_ndvi`, `crop_benchmark_ndvi` (80% of the crop peak benchmark),
-  `pct_below_crop_benchmark`, valid pixels and percentage, and whether the
-  scene is canopy-developed (`>= 65%` of benchmark) and above/following peak.
-- A cell is **persistent low** when below the crop-relative benchmark in
-  `>= 60%` of qualifying canopy-developed observations (`>= 3` scenes).
+- Per scene: median, P10/P90, IQR, crop-relative benchmark (80% of crop peak),
+  percent area below benchmark, valid pixels/percentage, and developed / above
+  peak flags.
+- A cell is **persistent low** when below the benchmark in `>= 60%` of
+  qualifying canopy-developed observations (`>= 3` scenes).
 - **Stress-induced low area** is low after peak but not before; **chronic
   persistence** is persistent low area as a share of the field.
 - Fields without at least three aligned canopy-developed scenes are marked
-  `spatial_available = False` with **Spatial persistence unavailable** and a
-  reason (e.g. usable scenes do not share a common raster grid).
+  `spatial_available = False` with an unavailable reason.
 
-The spatial explorer displays a downsampled 28×28 within-field surface (SVG
-cells; chronic cells highlighted) with field metadata, soil context (dominant
-soil, drainage, AWC, organic matter, slope), and clarity that soil/terrain are
-aligned at field level only, not pixel-by-pixel. Fields without an aligned
-surface show an explicit unavailable message.
+The Field investigation tab shows two inline SVG maps on the same extent:
+within-field canopy NDVI and persistent low-canopy areas, with synchronized
+cell hover. Fields without aligned surfaces show `No aligned spatial surface
+for this field.` Soil and terrain are field-level context only (not aligned
+pixel-by-pixel), shown in the soil characteristics chart.
 
 ### Soil Health Score
 
-The score is a transparent 0–100 weighted composite of seven components. Each
-raw input is normalized to a component score, multiplied by its weight, and
-summed:
+The score is a transparent 0–100 weighted composite of seven components:
 
 | Component | Weight | Raw input | Normalization to 0–100 |
 | --- | ---: | --- | --- |
@@ -195,30 +195,27 @@ summed:
 
 Additional rules:
 
-- **Missing components**: omitted and the remaining weights are renormalized;
-  `soil_health_coverage_pct` records the available weight share so partial data
-  never silently produces a zero.
-- **Largest soil score limitation**: the component with the largest weighted
-  gap, `weight × (100 - component_score)`, reported with its component score
-  and weighted gap points. This is **score accounting**, not a demonstrated
-  production constraint.
+- **Missing components**: omitted and remaining weights renormalized;
+  `soil_health_coverage_pct` records available weight.
+- **Largest soil score limitation**: component with largest weighted gap,
+  `weight × (100 - component_score)`. This is score accounting, not a
+  demonstrated production constraint.
 - **Potential production constraint**: only labelled where a low component
-  (score `< 70`, gap `>= 5` weighted points) coincides with weak crop-relative
-  canopy, unusually fast post-peak decline, or high persistent low-canopy
-  area, with adequate observation confidence.
-- The formulas live in `soil_metrics.py` and are repeated on the dashboard and
-  in `manifest.json`.
+  (`score < 70`, gap `>= 5` weighted points) coincides with weak crop-relative
+  canopy, unusually fast post-peak decline, or high persistent low-canopy area,
+  with adequate observation confidence.
+- The score formulas live in `soil_metrics.py` and appear in the Methodology
+  dialog and manifest.
 
 ### Crop history and rotation outlook
 
 `summarize_crop_history` picks the dominant CDL crop by pixel count per
 field-year up to the analysis year, recomputing purity as
-`100 × dominant_pixels / total_pixels`. The crop-history heatmap shows 2019–2023
-with dominant crop and purity in each cell. The heuristic rotation outlook is
-retained in outputs and context only; **next-crop prediction is not part of the
-primary scorecard**.
+`100 × dominant_pixels / total_pixels`. The crop-history heatmap appears in
+Detailed data. Rotation outlook is retained in outputs and context only; next
+crop prediction is removed from the primary scorecard and main views.
 
-### Explicit hypotheses, relationships, and sample rules
+### Relationships, hypotheses, and sample rules
 
 `relationships.py` enforces sample-size guardrails:
 
@@ -230,229 +227,148 @@ primary scorecard**.
 | Corn (n=3) | Descriptive comparison only; never a crop-specific correlation or trend line |
 
 - Correlations also require at least seven pairs for leave-one-out checks.
-- Explanatory variables are **not ranked by correlation strength**. The page
-  reports prespecified pairs and their sensitivity, not a "most important
-  variable" leaderboard.
-- Default exploratory X variables: Soil Health Score, available water capacity,
-  organic matter, pH, CEC, drainage score, median slope, within-field IQR,
-  persistent low area, and stress-induced low area. Y variables include
-  crop-relative peak/season-mean deviation, peak and season mean NDVI, post-peak
-  decline, canopy persistence, within-field IQR, and persistent low area.
-- Hypothesis cards report **Supported / Partially supported / Unsupported /
-  Insufficient evidence**, confidence, evidence bullets, caveats, and sample
-  rule.
+- Explanatory variables are **not ranked by correlation strength**.
+- The Relationship analysis tab shows a compact evidence strip — correlation,
+  result excluding low-confidence field(s), sample size and evidence status
+  (Stable / Sensitive / Descriptive only) — plus one explanatory sentence and
+  expandable statistical details.
+- The hypothesis matrix maps plain-language questions to the relationship chart
+  or timeline. H1/H2/H4 configure the scatter; H3 switches to the Field
+  investigation timeline and reveals its interval evidence and stage caveat.
+- H1: greater AWC → smaller post-peak decline and longer persistence.
+- H2: higher Soil Health Score → stronger crop-relative canopy.
+- H3: post-peak scene intervals following dry or `>= 35 °C` exposure show faster
+  NDVI decline. The stage/timing check downgrades to **Partially supported /
+  Low** when stressed intervals start much earlier and at much higher NDVI than
+  unstressed intervals and no early unstressed control exists.
+- H4: stronger crop-relative performance → lower within-field IQR and
+  persistent low area (expected direction negative).
 
-Hypothesis definitions:
+### Priority actions and detailed categories
 
-- **H1** — greater AWC → smaller post-peak decline and longer persistence
-  (directional signals are declared to support when correlation sign matches
-  the expected direction with `|r| >= 0.20`, survive leave-one-out, and are not
-  reversed by low-confidence exclusion).
-- **H2** — higher Soil Health Score → stronger crop-relative canopy.
-- **H3** — post-peak intervals following dry or `>= 35 °C` exposure show
-  faster NDVI decline than unstressed post-peak intervals. Only
-  `phase == "post_peak"` intervals are used. A phenology/stage check flags when
-  stressed intervals start much earlier and at much higher NDVI than unstressed
-  intervals and no early unstressed control exists; the verdict is downgraded
-  to **Partially supported / Low** when confounded with normal senescence.
-- **H4** — stronger crop-relative performance → lower within-field IQR and
-  less persistent low-canopy area (signals declared to oppose when higher
-  performance would require lower variability).
+`narrative.build_field_actions` assigns the materiality category, primary
+signal, evidence, short action (≤20 words) and detailed action for every field.
+`narrative.build_recommendations` also keeps four detailed categories for
+export and the Detailed data dialog:
 
-### Priority actions and recommendation categories
-
-`narrative.build_field_actions` assigns `High`, `Medium`, or `Maintain` tiers
-and field-specific next checks from crop-relative and spatial evidence:
-
-- **Production investigation trigger**: unusually fast crop-relative decline
-  (`post_peak_decline_per_30d >= same-crop median + 0.02 NDVI/30 d`) together
-  with a weak crop-relative peak (`<= -0.025` NDVI) or high persistent
-  low-canopy area (`>= max(8%, Q75)`). Low-confidence fields are excluded.
-- **Data verification trigger**: Low observation confidence (or fewer than 5
-  usable scenes); the field is flagged for scene/cloud-mask verification
-  before any production interpretation.
-- **Soil score limitation trigger**: largest weighted soil score gap `>= 6`
-  points; labelled as score accounting only.
-- **Potential production constraint**: requires the ceiling conditions above
-  and matching low component scores; still exploratory, not causal.
-
-`narrative.build_recommendations` returns four explicit lists — **Production
-investigation**, **Soil score limitation**, **Potential production
-constraint**, and **Data verification** — each with field, crop, priority,
-trigger, evidence, confidence, and next check. A field can appear in more than
-one category when different evidence applies. The executive summary draws its
-"what next" answer from the first item in each non-empty category.
+- **Production investigation** — Priority/Concern fields.
+- **Soil score limitation** — largest weighted gap `>= 6` points.
+- **Potential production constraint** — low soil component(s) alongside
+  material canopy/spatial evidence (exploratory, not causal).
+- **Data verification** — Verify fields (low observation confidence).
 
 ## Reading the dashboard
 
-### Header, executive brief, and hypotheses
+### Farm overview
 
-The header gives grower/farm/year chips, acres, field count, average peak
-NDVI, average Soil Health Score, target-season weather, and data coverage. The
-executive brief answers four questions in four cards:
+- **Indicators**: four compact reference visuals — rainfall, extreme-heat days,
+  average peak canopy, imagery confidence.
+- **Farm map**: defaults to Investigation priority categories with text labels
+  and legend; layer buttons switch to crop-relative canopy, AWC, organic matter,
+  within-field variability, persistent low area, Soil Health Score or median
+  slope. Drag to pan, scroll/buttons to zoom, home to fit. Clicking a field or
+  label opens its Field investigation.
+- **Crop-relative canopy**: diverging bars sorted by peak NDVI deviation from
+  same-crop median. Purple hatched clipped bar marks low-confidence `ia-r2`; the
+  axis scale is based on adequately observed fields.
+- **Investigation priorities**: one row per actionable field with status,
+  primary signal and one next action; click a row to open the field.
 
-- **What happened?** target-season precipitation and ≥35 °C days versus the
-  full reference and the reference excluding 2023; crop mix; observed peak NDVI
-  range.
-- **What might explain it?** H1–H4 verdicts, crop-relative comparison and
-  observation-confidence caveat, and the leading/lagging adequately observed
-  fields on crop-relative canopy.
-- **How confident are we?** observation-confidence counts and low-confidence
-  fields; only three distinct weather profiles so weather evidence is temporal;
-  spatial persistence coverage.
-- **What should be investigated next?** first data-verification, production,
-  potential-constraint, and soil-score-limitation checks.
+### Field investigation
 
-Hypothesis cards show the verdict badge, confidence, summary, evidence bullets,
-and expandable caveats. The H3 card and weather-section verdict carry the same
-stage/timing caveat.
+Field selector in the top bar updates every panel. Four metrics show peak NDVI,
+crop median, persistent low area and Soil Health Score with short context.
+Below:
 
-### 01 / Farm overview
+1. Paired spatial maps (canopy + persistent low) with linked cell hover; an
+   explicit unavailable state when aligned rasters are missing.
+2. Three-panel seasonal timeline on a shared Apr 1–Oct 31 axis: NDVI vs crop
+   peers, rainfall or cumulative deficit, daily maximum temperature with 30/35 °C
+   reference lines; observed points, interpolation between observations only, no
+   extrapolation; dry spans and ≥35 °C periods shaded; synced hover.
+3. Soil characteristics comparison chart with selected-field dot, farm median
+   marker and target bands (pH 6.0–7.0; slope ≤2% screening band).
+4. Recommended action (≤20 words) with expandable evidence.
 
-- **Field-boundary map**: drag to pan, scroll or use +/- to zoom, home to fit.
-  Layer buttons switch between crop-relative NDVI deviation, available water
-  capacity, organic matter, within-field IQR, persistent low area, Soil Health
-  Score, median slope, and acreage. Hover shows crop, CDL purity, acres, peak
-  NDVI, crop-relative deviation, soil score, and layer value. Clicking a field
-  updates the linked scorecard label, timeline, and spatial explorer.
-- **Field portfolio scorecard**: crop-relative peak/season metrics, confidence,
-  spatial availability, soil score, largest score limitation, and action
-  priority. Rows are clickable; the crop selector filters rows.
+### Relationship analysis
 
-### 02 / Crop performance and variability
+Select explanatory and response variables; the chart and evidence strip update
+together with the active crop. Descriptive-only pairs show points/medians and
+no trend line. The evidence strip shows correlation, without-low-confidence
+result, sample size and evidence status. The hypothesis matrix configures the
+chart or timeline when a question is selected. All statistical caveats are
+revealed in the expandable evidence details; detailed guardrails live in
+Methodology.
 
-- **NDVI seasonal curves**: observed scene means per field, not daily
-  interpolation; a field-focus dropdown isolates one field.
-- **Crop-relative peak NDVI deviation**: bars show peak minus same-crop median,
-  coloured by crop, hover for crop rank and confidence.
-- **CDL crop history (2019–2023)**: field × year heatmap with purity labels.
-- **Within-field canopy variability**: P10 / median / P90 ranges by field with
-  IQR hover.
-- **Chronic vs stress-induced low-canopy area**: persistent low area compared
-  with low area appearing only after peak.
-- **Canopy metrics table**: peak (date), crop-relative deviation, seasonal
-  integral, post-peak decline/30 d, persistence, within-field IQR, observation
-  confidence badge, and suppression flags.
-- **Spatial pattern explorer**: selected-field P10/median/P90, IQR, area below
-  crop-relative benchmark, chronic and stress-induced low area, persistence
-  confidence, soil and terrain context, and the 28×28 cell surface with chronic
-  cells highlighted. Unavailable fields show `No aligned spatial surface...`.
+### Dialogs
 
-### 03 / Environmental influences
-
-- **Field-linked timeline**: three stacked panels share a date axis:
-  - **NDVI**: dashed interpolated line **only between observed scenes** (never
-    extrapolated), distinct observed Sentinel markers, same-crop peer benchmark
-    with peer count on hover, selected-field peak marker, and the selected
-    field's crop; the default field prefers a spatial-available field with the
-    strongest crop-relative canopy.
-  - **Rainfall**: daily rainfall bars plus optional cumulative rainfall deficit
-    toggle (hides rainfall bars and updates the axis title to `Deficit (mm)`).
-  - **Temperature**: daily maximum temperature with `>= 35 °C` exposure markers.
-  - The shared visible date axis is fixed to Apr 1–Oct 31; any out-of-season
-    observed scenes remain outside the visible range rather than extrapolated.
-  - the timeline field selector, map, scorecard rows, and metric table all
-    update the same selected field.
-- **H3 weather-timing verdict**: verdict, confidence, interval contrast
-  (stressed vs unstressed medians), and phenology caveat.
-- **Seasonal precipitation & GDD by year**: bars/line for the baseline years
-  against reference means, target year highlighted.
-- **2023 cumulative precipitation vs baseline**: target accumulation against
-  the baseline mean and min–max band.
-- **5-year growing-season baseline table**: precipitation, anomalies, GDD, heat
-  days, extreme heat days, heavy-rain days; target year highlighted.
-- **Weather profile table**: distinct field weather profiles with field counts
-  and the cross-field inference suppression note.
-
-### 04 / Soil constraints and relationships
-
-- **Largest soil score limitation by field**: horizontal stacked/limiting
-  display making clear which component contributes the largest weighted gap.
-- **Score limitation vs production constraint**: explains the terminology and
-  lists where canopy/weather/spatial evidence does or does not elevate a score
-  limitation into a potential production constraint.
-- **Soil Health Score components**: stacked weighted points summing to the
-  score; hover shows component score, raw input, and weighted points.
-- **Formula panel**: every component, weight, and normalization.
-- **Exploratory relationships with sample-size guardrails**: X/Y selectors,
-  crop filter, Pearson/Spearman, sample size, leave-one-out range, exclusion
-  sensitivity, and a plot that shows a trend line only when correlation is
-  allowed; Corn shows points and descriptive counts only with no trend line.
-- **Pre-specified sensitivity findings**: key prespecified pairs with `n`,
-  Pearson/Spearman, LOO range, most influential field, low-confidence exclusion
-  result, and whether the sign flipped.
-- **Soil inputs table**: field, crop, raw OM / pH / AWC / CEC / drainage / slope,
-  component scores, soil health score, limiting component, and weighted gap.
-
-### 05 / Management priorities
-
-Four recommendation sections (**Production investigation**, **Soil score
-limitation**, **Potential production constraint**, **Data verification**) with
-counts, field/crop/priority, trigger, evidence, confidence, and next check.
-Below them are the field-level action sequence table and the
-"Recommended investigation by field" table with recommended action text and
-rationale. Recommendation counts respect the crop selector.
+- **Methodology** includes data sources, formulas, materiality thresholds,
+  coverage, warnings, limitations and identifiers/timestamp.
+- **Detailed data** includes canopy metrics table, field evidence register,
+  soil inputs, weather baseline, recommendation categories and supporting
+  charts.
 
 ## Worked example: ia-demo-grower, 2023
 
 The default Iowa demo run covers 10 fields and 6,409.2 acres in Kossuth County,
 Iowa:
 
+- **Overview indicators**: seasonal rainfall **509 mm** (↓17% vs 617 mm
+  reference), extreme-heat days **11.9** vs 5.7 reference (↑108%), average peak
+  canopy **0.64 NDVI** (0.52–0.69 range), imagery confidence **9/10** medium or
+  high (Low: `ia-r2`).
 - **Crop mix (2023 CDL)**: 7 Soybeans, 3 Corn; dominant-crop purity 96.8–99.6%.
-- **NDVI**: 80 usable 2023 scenes out of 81 (one low-valid scene excluded).
-  Average peak NDVI 0.638, led by `ia-r5` (0.689) and lowest on `ia-r2`
-  (0.517). Observation confidence is High 7, Medium 2, Low 1; `ia-r2` is Low
-  (4 usable scenes, peak not bracketed) so its post-peak decline and
-  persistence are suppressed.
-- **Weather**: 2023 season precipitation averaged 509 mm, −107 mm (−17%) versus
-  the 2021–2025 baseline mean of 616.6 mm, and −134.3 mm (−21%) versus the
-  reference excluding 2023 (643.5 mm). GDD reached 1,955.6 (+120, +6.5% vs the
-  full baseline; +149.9, +8.3% above the excluding-2023 reference mean of
-  1,805.6). Extreme-heat days averaged 11.9 versus 5.7 in the baseline (4.2
-  excluding 2023). The baseline is anchored by wetter, cooler 2024 and 2025
-  seasons. Only 3 distinct weather profiles exist across the 10 fields.
-- **Spatial**: persistence available on 8/10 fields; `ia-r5` and `ia-r8` lack
-  usable scenes on a shared aligned grid. Five fields (`ia-r1`, `ia-r3`,
-  `ia-r4`, `ia-r7`, `ia-r9`) have 3 canopy-developed aligned scenes (Medium
-  persistence confidence); `ia-r6` and `ia-r10` have only 2 (Low); and `ia-r2`
-  has 1 (Low) and is also excluded from post-peak persistence by low
-  observation confidence.
-- **Soil**: average Soil Health Score 79.3 / 100. `ia-r3` leads at 88.5; `ia-r9`
+- **NDVI**: 80 usable 2023 scenes out of 81. Average peak NDVI 0.638, led by
+  `ia-r5` (0.689) and lowest on `ia-r2` (0.517). Observation confidence is High
+  7, Medium 2, Low 1 (`ia-r2`, 4 usable scenes, peak unbracketed; decline and
+  persistence suppressed).
+- **Weather**: 2023 precipitation 509 mm (−17% vs full baseline 616.6 mm;
+  −21% vs reference excluding 2023, 643.5 mm). GDD 1,955.6 (+6.5% vs full
+  baseline; +8.3% vs excluding-2023 mean 1,805.6). Extreme-heat days 11.9 vs
+  5.7 (4.2 excluding 2023). Only 3 distinct field weather profiles exist.
+- **Spatial**: persistence available on 8/10 fields; `ia-r5` and `ia-r8` lack a
+  shared aligned grid. Five fields have 3 developed aligned scenes (Medium
+  persistence confidence); `ia-r6` and `ia-r10` have 2 (Low); `ia-r2` has 1 and
+  is Low observation confidence. `ia-r9` has **29.9% persistent low-canopy area**
+  (45.1% stress-induced), IQR 0.247; `ia-r10` has IQR 0.222 and decline 0.30
+  NDVI/30 d but persistent low area unavailable (2 developed scenes).
+- **Soil**: average Soil Health Score 79.3/100. `ia-r3` leads at 88.5; `ia-r9`
   is lowest at 66.2. All ten fields are `Poorly drained` and `moderate` erosion
-  risk. Available water capacity is the largest score limitation on 6 of 10
-  fields, drainage class on 3, and organic matter on 1 (`ia-r5`). These are
-  score limitations; only `ia-r9` combines a low component with weak canopy and
-  spatial evidence, producing the sole **Potential production constraint**
-  (`Organic matter; Available water capacity`, still exploratory).
+  risk. AWC is the largest score limitation on 6/10 fields, drainage on 3,
+  organic matter on 1 (`ia-r5`). Only `ia-r9` combines a low component with
+  canopy/spatial evidence to make a potential production constraint (Organic
+  matter; Available water capacity, still exploratory).
+- **Materiality priorities**:
+  - **Verify** `ia-r2` — Only 4 usable scenes → Verify canopy observations.
+  - **Priority** `ia-r9` — 29.9% persistent low-canopy area → Inspect affected zones and compare soil moisture with stronger areas.
+  - **Concern** `ia-r10` — High canopy variability (IQR 0.22) → Check establishment uniformity and compare canopy variability across the field.
+  - **Positive benchmark** `ia-r5` — Highest relative peak NDVI → Review successful practices.
+  - `ia-r1` is also positive in the comparison chart (+0.025) but not in the top overview row; `ia-r3`, `ia-r4`, `ia-r6`, `ia-r7`, `ia-r8` are Monitor on overview (soil-score gaps remain in detailed data).
+- **Materiality validation**: near-median peak fields (`ia-r3`, `ia-r4`,
+  `ia-r6`, `ia-r7`, `ia-r8`, `ia-r9`, `ia-r10`) produce no peak-only flags;
+  `ia-r10` is flagged by high IQR and faster decline, `ia-r9` by persistent low
+  area. Stricter thresholds change `ia-r1`; looser thresholds change `ia-r8`
+  and `ia-r10` — documented in `manifest.json`.
+- **Hypotheses**:
+  - **H1 Unsupported / Low** — AWC vs post-peak decline r=+0.04 (n=9); vs
+    persistence r=−0.05 (n=9); no meaningful directional signal.
+  - **H2 Partially supported / Low–moderate** — Soil Health Score vs
+    crop-relative season mean r=+0.23 (n=10; Soybeans r=+0.29, n=7), but vs
+    crop-relative peak r=−0.11 (n=10), sensitive to individual fields.
+  - **H3 Partially supported / Low** — stressed post-peak intervals decline
+    faster (median −0.233/30 d, n=22) than unstressed (−0.004/30 d, n=10), but
+    stressed intervals start at median NDVI 0.60 (Aug 22) vs 0.10 (Oct 21) and
+    all intervals starting above 0.25 NDVI were stressed; senescence
+    confounding.
+  - **H4 Partially supported / Low** — within-field IQR vs crop-relative peak
+    r=+0.31 (n=8), LOO −0.59 to +0.43, excluding `ia-r2` flips to −0.59;
+    Soybeans r=−0.60 (n=6).
+- **Relationship example**: Organic matter vs peak NDVI — correlation −0.58,
+  excluding `ia-r2` −0.17, n=10, evidence Sensitive; “The apparent relationship
+  weakens considerably when ia-r2 is removed.”
 - **Terrain**: median slope ranges roughly 1.7–2.5%. The optional DEM
   conditioning backend was unavailable, so slope/risk proxies use the
-  unconditioned DEM; the narrative and manifest record this status.
-- **Hypotheses**:
-  - **H1 Unsupported / Low** — AWC vs post-peak decline (r = +0.04, n = 9) and
-    persistence (r = −0.05, n = 9) show no meaningful directional signal;
-    leave-one-out ranges straddle zero.
-  - **H2 Partially supported / Low–moderate** — Soil Health Score vs
-    crop-relative season mean is positive (r = +0.23, n = 10; Soybeans
-    r = +0.29, n = 7), but vs crop-relative peak it is near zero/negative
-    (r = −0.11, n = 10) and sensitive to individual fields.
-  - **H3 Partially supported / Low** — post-peak stressed intervals decline
-    faster (−0.233/30 d, n = 22) than unstressed intervals (−0.004/30 d, n = 10),
-    but stressed intervals start at median NDVI 0.60 (Aug 22) versus 0.10
-    (Oct 21) for unstressed and every interval starting above 0.25 NDVI was
-    stressed; no early unstressed control exists, so the signal is confounded
-    with phenology/senescence.
-  - **H4 Partially supported / Low** — within-field IQR vs crop-relative peak
-    (r = +0.31, n = 8) is sign-sensitive: leave-one-out −0.59 to +0.43 and it
-    flips to −0.59 excluding low-confidence `ia-r2`. Soybeans alone shows
-    r = −0.60 (n = 6).
-- **Recommendations**: Production investigation 2 (`ia-r9`, `ia-r10`), Soil
-  score limitation 5 (`ia-r2`, `ia-r4`, `ia-r5`, `ia-r7`, `ia-r9`), Potential
-  production constraint 1 (`ia-r9`), Data verification 1 (`ia-r2`). Field-level
-  priorities: `ia-r9` and `ia-r2` are High (production investigation and data
-  verification respectively); `ia-r10`, `ia-r5`, `ia-r4`, and `ia-r7` are
-  Medium; `ia-r1`, `ia-r3`, `ia-r6`, and `ia-r8` are Maintain.
-- **Rotation outlook**: retained in outputs as heuristic context; the primary
-  scorecard does not predict a next crop.
+  unconditioned DEM.
 
 ## Reusing the workflow
 
@@ -472,32 +388,32 @@ The modules are importable without the CLI. A caller can:
 - build the relationship matrix and verdicts with
   `relationships.build_relationship_matrix(...)` and
   `relationships.evaluate_hypotheses(...)`
-- build actions, recommendations, executive summary, and narrative with
-  `narrative.build_field_actions(...)`, `narrative.build_recommendations(...)`,
-  `narrative.build_executive_summary(...)`, and `narrative.build_narrative(...)`
-- render figures with the builders in `plotting.py`, and browser panels with
+- build materiality priorities, actions, recommendations and narrative with
+  `narrative.build_field_actions(...)`, `narrative.materiality_sensitivity(...)`,
+  `narrative.build_recommendations(...)`, and `narrative.build_narrative(...)`
+- render figures with `plotting.py`, and browser panels with
   `timeline_panel.py`, `relationship_panel.py`, `spatial_panel.py`, and
   `map_panel.py`.
 
 `row_crop_dashboard.prepare(...)` returns a `PreparedDashboard` with all frames,
 payloads, and figures inputs, and `write_outputs(...)` renders the HTML, CSVs,
-and manifest. Keep the score formulas centralized in `soil_metrics.py` so the
-dashboard, manifest, and docs agree; keep sample rules centralized in
-`relationships.py` so the browser and narrative apply the same thresholds.
+and manifest. Keep score formulas centralized in `soil_metrics.py`, sample rules
+in `relationships.py`, and materiality thresholds in `narrative.py`.
 
 ## Extension points
 
 - Change the analysis year or baseline with `--year`, `--baseline-start`, and
   `--baseline-end`; labels and manifest fields follow automatically. Use
-  `--farm` to analyze a single farm instead of all farms under the grower.
+  `--farm` to analyze one single farm.
 - Add map layers in `map_panel.LAYER_SPECS` (and the matching payload field);
   add the columns to `PreparedDashboard.fields` first.
 - Adjust Soil Health Score weights or thresholds only in `soil_metrics.py` and
-  update its docstring, tests, and the formula panel text.
+  update its docstring, tests, and the Methodology dialog.
 - Adjust sample-size guardrails or hypothesis rules only in `relationships.py`
-  and update tests and the README/GUIDE tables.
-- Add new decision rules in `narrative.build_field_actions` /
-  `build_recommendations`; keep the rationale strings so the scorecard,
-  recommendations, and narrative explain each trigger.
-- Export new supporting CSVs in `write_outputs` so every chart on the page has
-  an auditable table beside it.
+  and update tests and docs.
+- Adjust materiality thresholds only in `narrative.MATERIALITY_THRESHOLDS`; the
+  manifest sensitivity report and analytics update automatically.
+- Add new decision rules in `narrative.build_field_actions` and
+  `build_recommendations`; keep evidence and short-action strings aligned.
+- Export new supporting CSVs in `write_outputs` so every chart has an auditable
+  table beside it.

@@ -183,6 +183,21 @@ def build_timeline_payload(
                         }
                     )
                 run_start = None
+        heat_flags = (pd.to_numeric(daily["T2M_MAX"], errors="coerce") >= 35.0) & daily["weather_observed"]
+        heat_spans: list[dict[str, Any]] = []
+        heat_start: int | None = None
+        for idx, flag in enumerate(heat_flags.to_list() + [False]):
+            if flag and heat_start is None:
+                heat_start = idx
+            elif not flag and heat_start is not None:
+                heat_spans.append(
+                    {
+                        "start": season_strings[heat_start],
+                        "end": season_strings[idx - 1],
+                        "days": int(idx - heat_start),
+                    }
+                )
+                heat_start = None
         cumulative_field = precip.fillna(0.0).cumsum().to_numpy(dtype=float)
         deficit = cumulative_field - baseline_cumulative
         deficit_list = [
@@ -222,6 +237,7 @@ def build_timeline_payload(
                 "precip_raw": precip_list,
                 "tmax_c": tmax_list,
                 "dry_spans": dry_spans,
+                "heat_spans": heat_spans,
                 "cumulative_deficit_mm": deficit_list,
                 "weather_coverage_pct": _safe(field.get("weather_event_coverage_pct")),
                 "event": field_event,
@@ -271,12 +287,11 @@ def build_timeline_payload(
 TIMELINE_HTML = """
 <div class="timeline-shell" data-rc-timeline>
   <div class="timeline-controls">
-    <label class="field-select-label" for="timeline-field-select">Field linked to map &amp; timeline</label>
-    <select id="timeline-field-select" data-timeline-field aria-label="Select field for linked timeline"></select>
     <label class="timeline-toggle"><input type="checkbox" data-timeline-deficit> Show cumulative rainfall deficit</label>
+    <span class="timeline-hint">Shared Apr 1–Oct 31 axis · observed points vs interpolation · hover synchronised · dry and ≥35 °C periods shaded</span>
   </div>
   <div id="stress-timeline" class="rc-timeline-plot" data-timeline-plot></div>
-  <p class="footnote" data-timeline-caption>Three panels share one Apr 1–Oct 31 date axis. Filled points are observed Sentinel scenes; dotted segments are linear interpolation between observations only; no extrapolation beyond the observed scene window. The dashed benchmark averages same-crop peer fields where they have bracketing observations; hover shows peer count.</p>
+  <p class="footnote" data-timeline-caption>Three panels share one Apr 1–Oct 31 date axis; filled points are observed scenes, dotted segments interpolate between observations only with no extrapolation, and the dashed line is the same-crop peer mean.</p>
 </div>
 """
 
@@ -379,6 +394,13 @@ TIMELINE_JS = r"""
     });
 
     var shapes = [];
+    (field.heat_spans || []).forEach(function (span) {
+      shapes.push({
+        type: 'rect', xref: 'x3', yref: 'paper',
+        x0: span.start, x1: span.end, y0: 0.075, y1: 0.985,
+        fillcolor: 'rgba(196,91,60,0.055)', line: {width: 0}, layer: 'below'
+      });
+    });
     (field.dry_spans || []).forEach(function (span) {
       shapes.push({
         type: 'rect', xref: 'x2', yref: 'y2 domain',
@@ -394,24 +416,24 @@ TIMELINE_JS = r"""
     var annotations = [
       {x: 0, y: 1.02, xref: 'x domain', yref: 'y domain', text: 'NDVI canopy development · ' + field.slug + ' (' + field.crop + ')', showarrow: false, xanchor: 'left', font: {size: 11, color: colors.ink}},
       {x: 0, y: 1.02, xref: 'x2 domain', yref: 'y2 domain', text: showDeficit ? 'Cumulative rainfall deficit vs reference mean' : 'Daily rainfall · shaded ≥7-day dry spells', showarrow: false, xanchor: 'left', font: {size: 11, color: colors.ink}},
-      {x: 0, y: 1.02, xref: 'x3 domain', yref: 'y3 domain', text: 'Maximum temperature · exposure thresholds 30 / 35 °C', showarrow: false, xanchor: 'left', font: {size: 11, color: colors.ink}},
+      {x: 0, y: 1.02, xref: 'x3 domain', yref: 'y3 domain', text: 'Maximum temperature · 30 / 35 °C thresholds · ≥35 °C shaded', showarrow: false, xanchor: 'left', font: {size: 11, color: colors.ink}},
       {x: 1, y: 30, xref: 'x3 domain', yref: 'y3', text: '30 °C', showarrow: false, xanchor: 'right', yanchor: 'bottom', font: {size: 9.5, color: '#9a6b1d'}},
       {x: 1, y: 35, xref: 'x3 domain', yref: 'y3', text: '35 °C', showarrow: false, xanchor: 'right', yanchor: 'bottom', font: {size: 9.5, color: '#a43825'}}
     ];
 
     var layout = {
-      height: 760, margin: {l: 58, r: 30, t: 24, b: 42},
+      height: 720, margin: {l: 58, r: 26, t: 22, b: 64},
       paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
       hovermode: 'x unified', hoverlabel: {bgcolor: '#ffffff', bordercolor: '#d6dfd8', font: {size: 11, color: colors.ink}},
       font: {family: "Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif", size: 11, color: colors.ink},
-      showlegend: true, legend: {orientation: 'h', x: 0, y: -0.09, font: {size: 9.5, color: colors.muted}},
+      showlegend: true, legend: {orientation: 'h', x: 0, y: -0.12, font: {size: 9.5, color: colors.muted}},
       shapes: shapes, annotations: annotations, dragmode: 'zoom',
-      xaxis: Object.assign(baseAxis([0.70, 1.0], 'y'), {matches: 'x3', showticklabels: false}),
-      yaxis: Object.assign(baseAxis([0.71, 0.99], 'x', 'NDVI'), {gridcolor: colors.grid, range: [0, Math.max(0.85, (peak || 0.7) * 1.14)]}),
-      xaxis2: Object.assign(baseAxis([0.40, 0.62], 'y2'), {matches: 'x3', showticklabels: false}),
-      yaxis2: Object.assign(baseAxis([0.40, 0.61], 'x2', showDeficit ? 'Deficit (mm)' : 'Rain (mm)'), {gridcolor: colors.grid}),
-      xaxis3: Object.assign(baseAxis([0.08, 0.30], 'y3', 'Date'), {tickformat: '%b %d', range: [payload.season_start, payload.season_end]}),
-      yaxis3: Object.assign(baseAxis([0.08, 0.30], 'x3', 'Tmax (°C)'), {gridcolor: colors.grid})
+      xaxis: Object.assign(baseAxis([0, 1], 'y'), {matches: 'x3', showticklabels: false}),
+      yaxis: Object.assign(baseAxis([0.70, 0.99], 'x', 'NDVI'), {gridcolor: colors.grid, range: [0, Math.max(0.85, (peak || 0.7) * 1.14)]}),
+      xaxis2: Object.assign(baseAxis([0, 1], 'y2'), {matches: 'x3', showticklabels: false}),
+      yaxis2: Object.assign(baseAxis([0.40, 0.62], 'x2', showDeficit ? 'Deficit (mm)' : 'Rain (mm)'), {gridcolor: colors.grid}),
+      xaxis3: Object.assign(baseAxis([0, 1], 'y3', 'Date'), {tickformat: '%b %d', range: [payload.season_start, payload.season_end]}),
+      yaxis3: Object.assign(baseAxis([0.10, 0.32], 'x3', 'Tmax (°C)'), {gridcolor: colors.grid})
     };
     window.Plotly.react(plotEl, traces, layout, config);
   }
@@ -425,9 +447,6 @@ TIMELINE_JS = r"""
     select.innerHTML = payload.field_options.map(function (item) {
       return '<option value="' + item.slug + '">' + item.label + ' · ' + item.confidence + ' confidence</option>';
     }).join('');
-    select.addEventListener('change', function () {
-      if (window.RCSelectField) { window.RCSelectField(select.value, 'timeline'); }
-    });
   }
   var checkbox = document.querySelector('[data-timeline-deficit]');
   if (checkbox) {

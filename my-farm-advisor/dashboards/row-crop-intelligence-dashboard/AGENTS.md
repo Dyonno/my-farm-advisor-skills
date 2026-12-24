@@ -5,9 +5,10 @@
 `dashboards/row-crop-intelligence-dashboard/` owns the reusable grower-level
 Row Crop Intelligence dashboard: one interactive Plotly HTML page covering all
 fields across every discovered farm under a grower for one analysis year, with
-a multi-year weather baseline, soil health scoring, crop history, explicit
-H1–H4 hypothesis tests, sensitivity checks, a field-linked timeline and spatial
-explorer, and generated investigation priorities.
+three views (Farm overview, Field investigation, Relationship analysis),
+materiality-based investigation priorities, H1–H4 hypothesis matrix,
+sensitivity checks, field-linked spatial maps and timeline, and one-click
+Methodology / Detailed data dialogs.
 
 ## Safe edit scope
 
@@ -40,6 +41,17 @@ task unless explicitly requested.
   `soil_metrics.py`; call the largest weighted gap the **largest soil score
   limitation** (score accounting), and use **potential production constraint**
   only where canopy/weather/spatial evidence also aligns.
+- Keep materiality thresholds centralized in `narrative.MATERIALITY_THRESHOLDS`
+  (Verify / Priority / Concern / Positive / Monitor). Near-median peak
+  differences must not trigger a production concern alone; low-confidence
+  fields are verified first; soil-score limitations alone stay out of overview
+  alerts. Record thresholds and sensitivity validation in the manifest.
+- Keep the default presentation to three tabs (Farm overview, Field
+  investigation, Relationship analysis) with one dominant visual per view,
+  four overview indicators, one short action per field (≤20 words), one-sentence
+  chart interpretations where possible, and no written executive paragraphs or
+  formula/detail walls in the main view. Put technical detail in the
+  Methodology and Detailed data dialogs.
 - Enforce sample-size guardrails in `relationships.py` and the browser:
   correlations need `>= 6` complete pairs with leave-one-out and
   low-confidence-exclusion sensitivity; 4–5 pairs are descriptive only; Corn
@@ -59,12 +71,15 @@ task unless explicitly requested.
   `${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/row-crop-intelligence/<grower>/<year>/`.
   Keep generated outputs and raw data out of Git.
 - Keep the narrative generated from computed frames so numbers and claims stay
-  in sync with the tables, including the four-question executive brief,
-  hypothesis verdicts/caveats, and the association-not-causation caveat.
+  in sync with the tables, including materiality priorities, hypothesis
+  verdicts/caveats, and the association-not-causation caveat.
+- Keep the two-reference weather comparison (overview indicators use the full
+  2021–2025 baseline; the reference excluding the target year stays in
+  detailed data/evidence/methodology) and the fixed Apr 1–Oct 31 timeline axis.
+- Keep tabs keyboard accessible with ARIA roles and URL hash state; ensure
+  Plotly charts resize when tabs or dialogs become visible.
 - Avoid hard-coded data claims in narrative copy; derive crop counts, field
-  counts, rankings, anomalies, and confidence counts from the inputs. Keep the
-  two-reference weather comparison (full baseline and baseline excluding the
-  target year) and the fixed Apr 1–Oct 31 timeline axis.
+  counts, rankings, anomalies, and confidence counts from the inputs.
 
 ## Read nearby docs first
 

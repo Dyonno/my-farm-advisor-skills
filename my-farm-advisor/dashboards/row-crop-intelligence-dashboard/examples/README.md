@@ -62,9 +62,9 @@ ${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/row-crop-intelligence/ia-dem
 ```
 
 The HTML has Plotly.js inlined and is roughly 5.9 MB; charts, tables, field
-overlays, timeline, relationship explorer, and spatial explorer work offline,
-while the optional Esri World Imagery basemap tiles need network access to
-display.
+overlays, timeline, relationship explorer, spatial maps and both dialogs work
+offline, while the optional Esri World Imagery basemap tiles need network access
+to display.
 
 ## Checking a run
 
@@ -79,12 +79,12 @@ root = Path(os.environ["DATA_PIPELINE_DATA_ROOT"]) / (
 )
 manifest = json.loads((root / "manifest.json").read_text())
 print(manifest["summaries"])
-print("farms:", manifest["inputs"]["farms"])
+print("overview priorities:", manifest["summaries"]["overview_priority_fields"])
+print("materiality validation:", manifest["summaries"]["materiality_validation"])
 print("warnings:", manifest["warnings"])
 print("outputs:", {name: rec["bytes"] for name, rec in manifest["outputs"].items() if rec})
 print("hypotheses:", [(h["id"], h["verdict"], h["confidence"]) for h in manifest["summaries"]["hypotheses"]])
 print("rec counts:", manifest["summaries"]["recommendation_counts"])
-print("score components:", manifest["methods"]["soil_health_score"]["components"])
 PY
 ```
 
@@ -98,43 +98,40 @@ The tests use synthetic frames and do not need the runtime data:
   -p 'test_*.py'
 ```
 
-They cover Soil Health Score normalization and renormalization, GDD/
-precipitation/heat thresholds, fixed-season weather and baseline anomalies
-(including reference excluding target year), cumulative precipitation bands,
-NDVI target-year summaries, observation confidence and low-confidence
-suppression, crop-relative metrics, spatial persistence/chronic vs
-stress-induced area, relationship sample-size guardrails and H1–H4 verdicts,
-timeline payloads and shared-axis markup, panel markup, multi-farm aggregation,
-and HTML rendering.
+They cover Soil Health Score normalization/renormalization, GDD/precip/heat
+thresholds, fixed-season weather and baseline anomalies (including reference
+excluding target year), cumulative precipitation bands, NDVI target-year
+summaries, observation confidence and low-confidence suppression, crop-relative
+metrics, materiality priorities and sensitivity documentation, spatial
+persistence/chronic vs stress-induced area, relationship sample-size guardrails
+and H1–H4 verdicts, timeline payloads/shared-axis markup, panel markup,
+multi-farm aggregation and three-tab HTML rendering.
 
 ## Visual and data check
 
 Open the HTML and confirm:
 
-- the header chips, KPI cards, and four-question executive brief match computed
-  values; H1–H4 cards show verdicts and confidence
-- all ten field polygons render and the map layer buttons switch metrics
-  (including crop-relative NDVI deviation, AWC, organic matter, within-field
-  IQR, persistent low area, Soil Health Score, slope, acreage)
-- the crop selector filters table rows, map fields, relationship traces, and
-  recommendation counts; Corn shows a descriptive-only warning with no
-  correlation or trend line
-- the timeline defaults to a spatial-available field, shows observed markers
-  distinct from interpolated segments, shares Apr 1–Oct 31 across its three
-  axes, and the cumulative deficit toggle retitles the axis `Deficit (mm)`
-- selecting a field from the timeline, canopy table, scorecard, or map updates
-  the linked labels, timeline, and spatial explorer
-- the spatial explorer renders SVG cells with chronic cells highlighted, or an
-  explicit unavailable message for `ia-r5` / `ia-r8`
-- the canopy metrics table flags `ia-r2` as Low observation confidence with
-  `suppressed` decline/persistence and no `nan`/`None` strings
-- the weather table highlights 2023 and matches `weather_farm_yearly_2021_2025.csv`
-- the soil table shows the largest score limitation, and only `ia-r9` appears
-  as a potential production constraint
-- the relationship explorer respects sample rules and sensitivity outputs match
-  `relationship_sensitivity_2023.csv`
-- the five section headings and expandable methodology details are present; no
-  escaped confidence-badge HTML is visible
+- **Farm overview** fits a 1440×1000 viewport with minimal scrolling; four
+  indicators show rainfall, heat, canopy and imagery confidence with reference
+  charts; map defaults to Investigation priority with labels; crop-relative bar
+  chart clips/hatches low-confidence `ia-r2`; priority table shows `ia-r2`
+  Verify, `ia-r9` Priority, `ia-r10` Concern, `ia-r5` Positive.
+- **Field investigation** opens `ia-r9` from the priority row; paired spatial
+  maps render linked 28×28 grids; timeline spans full width with observed vs
+  interpolated NDVI, rainfall/deficit toggle, temperature thresholds and dry/heat
+  shading shared across Apr 1–Oct 31; soil chart shows field vs farm median plus
+  pH/slope target bands; recommended action is one short sentence with “Why?”.
+- Selecting `ia-r5` shows the paired unavailable spatial state; `ia-r2` shows
+  Verify metrics/action and Low confidence.
+- **Relationship analysis** shows Soil Health Score vs crop-relative peak with
+  evidence strip and hypothesis matrix; Organic matter vs Peak NDVI shows
+  −0.58 / without `ia-r2` −0.17 / n=10 / Sensitive; H1/H2/H4 configure pairs;
+  H3 switches to the timeline and reveals interval evidence; Corn is
+  descriptive only with no trend line.
+- **Methodology** and **Detailed data** dialogs open and close; contain formulas,
+  thresholds, identifiers, full tables, recommendation categories and
+  supporting charts.
+- No escaped confidence-badge HTML or visible `nan`/`None` values.
 
 ## Runtime smoke without the installer
 

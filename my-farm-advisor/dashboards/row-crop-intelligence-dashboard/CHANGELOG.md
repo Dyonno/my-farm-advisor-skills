@@ -1,5 +1,72 @@
 # Changelog
 
+## 2026-12-24 — Presentation simplification and materiality priorities
+
+Simplified the investigation into a three-view dashboard while retaining the
+existing analytical calculations, exports and manifest. Added materiality
+rules so near-median peaks are not framed as production problems.
+
+### Presentation changes
+
+- Replaced the five-section scrolling report with three tabs:
+  - **Farm overview** — four compact reference indicators (rainfall, extreme-heat
+    days, average peak canopy, imagery confidence), investigation-priority map
+    as the default layer, crop-relative diverging comparison, and a short
+    priority table (Verify / Priority / Concern / Positive).
+  - **Field investigation** — field selector and four metrics, paired
+    within-field canopy/persistent-low SVG maps with linked cell hover, full-width
+    three-panel seasonal timeline (NDVI / rainfall or deficit / temperature) with
+    dry and ≥35 °C shading, soil characteristics comparison chart with pH and
+    slope target bands, and one short recommended action with expandable evidence.
+  - **Relationship analysis** — interactive scatter, compact evidence strip
+    (correlation, without low-confidence, sample size, evidence status), one
+    sentence interpretation, and an interactive H1–H4 matrix. H1/H2/H4 configure
+    the scatter; H3 opens the field timeline and its interval evidence.
+- Moved formulas, thresholds, sample rules, sources, IDs and timestamp into a
+  one-click **Methodology** dialog; moved full canopy metrics, field evidence
+  register, soil inputs, weather baseline, detailed recommendation categories
+  and supporting charts into a **Detailed data** dialog.
+- Removed the written four-question executive answers, long investigation
+  question and large hypothesis cards from the default view.
+- Added restrained colour semantics (green positive, amber concern, red
+  priority, blue water, purple verification, grey monitor/unavailable), text
+  labels alongside colour, accessible tabs with hash state, map field labels,
+  low-confidence clipped hatched bar, and dialog/Plotly resize handling.
+
+### Analytical refinement
+
+- Added materiality priority rules in `narrative.py`:
+  - Verify: low observation confidence or `<5` usable scenes.
+  - Priority: persistent low area ≥15%, crop-relative peak ≤−0.05, or ≥3
+    moderate signals.
+  - Concern: a moderate signal (peak ≤−0.025, IQR ≥ crop median +0.05, decline
+    ≥ crop median +0.02 NDVI/30 d, persistent low ≥ max(8%, Q75)).
+  - Positive: peak ≥+0.025 with adequate confidence.
+  - Monitor: no material trigger; soil-score limitations alone stay out of
+    overview alerts.
+- Near-median peaks are no longer standalone production concerns: `ia-r10`
+  (peak −0.004) is now a Concern driven by IQR 0.22 and decline 0.30 NDVI/30 d;
+  `ia-r9` (peak −0.012) is Priority driven by 29.9% persistent low-canopy area;
+  `ia-r2` is Verify; `ia-r5` is Positive benchmark.
+- Recorded thresholds, near-median guard and strict/loose sensitivity results in
+  `manifest.json` under `summaries.materiality_validation`, plus
+  `investigation_priority_counts` and `overview_priority_fields`.
+- Added new priority/evidence columns to `field_metrics_<year>.csv`; existing
+  metric columns, hypotheses, relationships and all 13 manifest outputs retained.
+
+### Verification
+
+- Unit tests: **45 pass** (added materiality/near-median and sensitivity test).
+- Runtime regenerated: 10 fields, 6,409 acres, HTML ~5.9 MB, 12 CSVs + manifest.
+- Headless Chromium: no JS errors; verified tabs, four indicators, priority
+  table and clicks, map priority layer and labels, paired spatial maps and
+  unavailable field, full-width timeline and deficit toggle, soil chart, field
+  selection, crop filter, relationship evidence/sentence, hypothesis matrix
+  navigation, both dialogs and map click. Overview fits 1440×1000 with minimal
+  scroll (~43 px).
+- Fixed duplicate relationship plot ID/layout overflow and dialog target mapping
+  during browser verification.
+
 ## 2026-12-23 — Agricultural investigation rework
 
 Reworked the grower-level Row Crop Intelligence dashboard into an explicit

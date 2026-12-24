@@ -584,6 +584,12 @@ class NarrativeTests(unittest.TestCase):
             "production_investigation_flag",
             "data_verification_flag",
             "potential_production_constraints",
+            "investigation_priority",
+            "investigation_priority_label",
+            "priority_signal",
+            "priority_action_short",
+            "priority_evidence",
+            "overview_priority_flag",
         ):
             self.assertIn(column, result.columns)
         self.assertEqual(set(result["ndvi_rank"]), {1, 2, 3, 4})
@@ -592,26 +598,76 @@ class NarrativeTests(unittest.TestCase):
             self.assertIn(row["action_priority"], {"High", "Medium", "Maintain"})
             self.assertTrue(str(row["priority_action"]))
             self.assertTrue(str(row["recommended_action"]))
+            self.assertLessEqual(len(str(row["priority_action_short"]).split()), 20)
 
         by_slug = result.set_index("field_slug")
-        # Low-confidence field with weak crop-relative peak is High priority for verification.
-        self.assertEqual(by_slug.loc["ia-r2", "action_priority"], "High")
+        # Low-confidence field is verification-first, not a production concern.
+        self.assertEqual(by_slug.loc["ia-r2", "investigation_priority"], "verify")
+        self.assertEqual(by_slug.loc["ia-r2", "investigation_priority_label"], "Verify")
         self.assertTrue(bool(by_slug.loc["ia-r2", "data_verification_flag"]))
         self.assertFalse(bool(by_slug.loc["ia-r2", "production_investigation_flag"]))
-        # High-confidence weak crop-relative field with a low AWC component is a
-        # production investigation and a potential (not proven) production constraint.
+        self.assertEqual(by_slug.loc["ia-r2", "action_priority"], "High")
+        self.assertEqual(by_slug.loc["ia-r2", "priority_signal"], "Only 3 usable scenes")
+        self.assertEqual(by_slug.loc["ia-r2", "priority_action_short"], "Verify canopy observations")
+        # High-confidence field with persistent low-canopy area is a priority.
+        self.assertEqual(by_slug.loc["ia-r3", "investigation_priority"], "priority")
         self.assertEqual(by_slug.loc["ia-r3", "action_priority"], "High")
         self.assertTrue(bool(by_slug.loc["ia-r3", "production_investigation_flag"]))
+        self.assertIn("persistent low-canopy area", str(by_slug.loc["ia-r3", "priority_signal"]))
+        self.assertIn("Inspect affected zones", str(by_slug.loc["ia-r3", "recommended_action"]))
         self.assertIn("Available water capacity", str(by_slug.loc["ia-r3", "potential_production_constraints"]))
-        self.assertIn("score-accounting", str(by_slug.loc["ia-r3", "recommended_action"]))
-        # Positive crop-relative benchmark fields are Maintain.
+        self.assertEqual(by_slug.loc["ia-r3", "priority_action_short"].split()[-1], "areas.")
+        # Positive fields are benchmarks; only the top positive enters overview priorities.
+        self.assertEqual(by_slug.loc["ia-r1", "investigation_priority"], "positive")
         self.assertEqual(by_slug.loc["ia-r1", "action_priority"], "Maintain")
-        self.assertEqual(by_slug.loc["ia-r4", "action_priority"], "Maintain")
-        self.assertIn("positive-deviation comparison field", str(by_slug.loc["ia-r1", "recommended_action"]))
+        self.assertTrue(bool(by_slug.loc["ia-r1", "overview_priority_flag"]))
+        self.assertEqual(by_slug.loc["ia-r1", "priority_signal"], "Highest relative peak NDVI")
+        self.assertIn("positive benchmark", str(by_slug.loc["ia-r1", "recommended_action"]))
+        self.assertEqual(by_slug.loc["ia-r4", "investigation_priority"], "positive")
+        self.assertFalse(bool(by_slug.loc["ia-r4", "overview_priority_flag"]))
 
         # Low-confidence field must not inherit derived post-peak production triggers.
         self.assertTrue(np.isnan(float(by_slug.loc["ia-r2", "post_peak_decline_per_30d"])))
         self.assertTrue(np.isnan(float(by_slug.loc["ia-r2", "canopy_persistence_days"])))
+
+    def test_materiality_prevents_near_median_false_alarm(self) -> None:
+        fields = _portfolio_fields().copy()
+        idx = fields.index[fields["field_slug"] == "ia-r3"][0]
+        fields.loc[idx, "crop_peak_ndvi_dev"] = -0.004
+        fields.loc[idx, "within_field_iqr_ndvi"] = 0.15
+        fields.loc[idx, "persistent_low_pct"] = 5.0
+        fields.loc[idx, "post_peak_decline_per_30d"] = 0.11
+        # Recompute using direct inputs to avoid stale materiality columns.
+        clean = fields.drop(
+            columns=[
+                "investigation_priority",
+                "investigation_priority_label",
+                "priority_signal",
+                "priority_action_short",
+                "priority_evidence",
+                "overview_priority_flag",
+                "production_investigation_flag",
+            ],
+            errors="ignore",
+        )
+        result = narrative.build_field_actions(clean).set_index("field_slug")
+        self.assertEqual(result.loc["ia-r3", "investigation_priority"], "monitor")
+        self.assertFalse(bool(result.loc["ia-r3", "production_investigation_flag"]))
+        self.assertEqual(result.loc["ia-r3", "priority_action_short"], "Maintain current monitoring")
+
+    def test_materiality_sensitivity_documents_thresholds_and_near_median_guard(self) -> None:
+        fields = _portfolio_fields().copy()
+        idx = fields.index[fields["field_slug"] == "ia-r3"][0]
+        fields.loc[idx, "crop_peak_ndvi_dev"] = -0.004
+        validation = narrative.materiality_sensitivity(fields)
+        self.assertIn("thresholds", validation)
+        self.assertEqual(validation["thresholds"]["peak_moderate"], -0.025)
+        self.assertIn("ia-r3", validation["near_median_peak_fields"])
+        self.assertEqual(validation["near_median_peak_flagged"], [])
+        self.assertIn("verify", validation["strict_priority_counts"])
+        self.assertIn("priority", validation["strict_priority_counts"])
+        self.assertIn("strict_changed_fields", validation)
+        self.assertIn("loose_changed_fields", validation)
 
     def test_recommendations_are_split_into_four_categories(self) -> None:
         fields = _portfolio_fields()
@@ -1347,17 +1403,18 @@ class PlottingTests(unittest.TestCase):
         self.assertIn('id="field-map"', html)
         self.assertIn("data-rc-map", html)
         expected_labels = (
-            "Crop-relative NDVI deviation",
+            "Investigation priority",
+            "Crop-relative canopy",
             "Available water capacity",
             "Organic matter",
-            "Within-field NDVI variability",
+            "Within-field variability",
             "Persistent low-canopy area",
             "Soil Health Score",
-            "Observation confidence",
-            "Investigation priority",
+            "Median slope",
         )
         for label in expected_labels:
             self.assertIn(label, html)
+        self.assertIn("Verify data", html)
         self.assertIn(map_panel.ESRI_TILE_URL, html)
         self.assertIn("World_Imagery/MapServer/tile", html)
         self.assertIn("Tiles © Esri", html)
@@ -1372,15 +1429,17 @@ class PlottingTests(unittest.TestCase):
         self.assertEqual(len(payload["layers"]), 8)
         self.assertEqual(len(payload["fields"]), len(fields))
         self.assertEqual([layer["label"] for layer in payload["layers"]], list(expected_labels))
-        self.assertEqual(payload["layers"][0]["label"], "Crop-relative NDVI deviation")
-        self.assertEqual(payload["layers"][5]["label"], "Soil Health Score")
-        self.assertEqual(payload["layers"][5]["min"], 0.0)
-        self.assertEqual(payload["layers"][5]["max"], 100.0)
-        self.assertEqual(payload["layers"][0]["min"], -payload["layers"][0]["max"])
+        self.assertEqual(payload["layers"][0]["kind"], "category")
+        self.assertEqual(payload["layers"][0]["column"], "investigation_priority")
+        self.assertEqual(payload["layers"][6]["label"], "Soil Health Score")
+        self.assertEqual(payload["layers"][6]["min"], 0.0)
+        self.assertEqual(payload["layers"][6]["max"], 100.0)
+        self.assertEqual(payload["layers"][1]["min"], -payload["layers"][1]["max"])
         self.assertEqual(payload["basemap"]["tiles"], map_panel.ESRI_TILE_URL)
         self.assertTrue(all(field["geometry"]["type"] == "Polygon" for field in payload["fields"]))
         self.assertEqual(len(payload["bounds"]), 4)
         self.assertTrue(all("crop_peak_ndvi_dev" in field for field in payload["fields"]))
+        self.assertTrue(all("investigation_priority" in field for field in payload["fields"]))
 
     def test_ndvi_curves_and_crop_history(self) -> None:
         fields = self._enriched()
@@ -1787,6 +1846,9 @@ class GrowerAggregationTests(unittest.TestCase):
                 },
             )
             self.assertIn("key_sensitivity_findings", stored["summaries"])
+            self.assertIn("materiality_validation", stored["summaries"])
+            self.assertIn("overview_priority_fields", stored["summaries"])
+            self.assertIn("investigation_priority_counts", stored["summaries"])
             self.assertNotIn("variable_importance", stored["summaries"])
             self.assertEqual(stored["methods"]["relationships"]["guardrails"].split(";")[0], "correlations require >=6 complete pairs")
             self.assertIn("potential_production_constraint", stored["methods"]["soil_health_score"])
@@ -1813,21 +1875,31 @@ class GrowerAggregationTests(unittest.TestCase):
             html_path = Path(stored["outputs"]["dashboard_html"]["path"])
             html = html_path.read_text(encoding="utf-8")
             for marker in (
-                "01 / Farm overview",
-                "02 / Crop performance and variability",
-                "03 / Environmental influences",
-                "04 / Soil constraints and relationships",
-                "05 / Management priorities",
+                'data-tab="overview"',
+                'data-tab="investigation"',
+                'data-tab="relationship"',
+                "Investigation priorities",
+                "Hypothesis check",
                 "id=\"timeline-data\"",
                 "data-rc-relationship",
                 "data-rc-spatial",
                 "data-rc-timeline",
+                "data-hypothesis-matrix",
+                "data-soil-chart",
             ):
                 self.assertIn(marker, html)
             self.assertNotIn("&lt;span class=\"badge", html)
             self.assertIn("badge badge--conf-low", html)
             self.assertIn("suppressed", html)
             self.assertNotIn("CARTO/OpenStreetMap", html)
+            metrics_csv = pd.read_csv(stored["outputs"]["field_metrics_csv"]["path"])
+            for column in (
+                "investigation_priority",
+                "priority_signal",
+                "priority_action_short",
+                "overview_priority_flag",
+            ):
+                self.assertIn(column, metrics_csv.columns)
 
 
 class BuildHtmlTests(unittest.TestCase):
@@ -1959,8 +2031,6 @@ class BuildHtmlTests(unittest.TestCase):
 
         self.assertEqual(html.count(bundle_marker), 1)
         self.assertNotIn("CARTO/OpenStreetMap", html)
-        self.assertIn("Field boundaries are plotted in WGS84 (EPSG:4326)", html)
-        self.assertIn("Esri World Imagery", html)
         bundle_pos = html.find(bundle_marker)
         first_newplot = html.find("Plotly.newPlot(")
         head_end = html.find("</head>")
@@ -1970,7 +2040,7 @@ class BuildHtmlTests(unittest.TestCase):
         self.assertLess(bundle_pos, html.find('id="stub-map"'))
         self.assertLess(bundle_pos, html.find('id="stub-ndvi"'))
 
-    def test_five_section_structure_executive_summary_and_confidence_markup(self) -> None:
+    def test_three_tab_structure_overview_investigation_and_relationship(self) -> None:
         data = self._data()
         figures = {
             name: f'<div id="stub-{name}"></div>'
@@ -1994,37 +2064,54 @@ class BuildHtmlTests(unittest.TestCase):
         html = row_crop_dashboard.build_html(data, figures, "window.Plotly = Plotly;")
 
         for marker in (
-            "Investigation brief",
-            "01 / Farm overview",
-            "02 / Crop performance and variability",
-            "03 / Environmental influences",
-            "04 / Soil constraints and relationships",
-            "05 / Management priorities",
-            "What happened?",
+            "Farm overview",
+            "Field investigation",
+            "Relationship analysis",
+            "Where should I look?",
+            "What’s happening here?",
             "What might explain it?",
-            "How confident are we?",
-            "What should be investigated next?",
-            "Explicit hypothesis tests",
-            "Recommended investigation by field",
-            "Score limitation vs production constraint",
-            "Observation confidence",
-            "Methodology, sample rules &amp; data notes",
+            "Seasonal rainfall",
+            "Extreme heat days ≥35°C",
+            "Average peak canopy",
+            "Imagery confidence",
+            "Investigation priorities",
+            "Within-field spatial pattern",
+            "Seasonal timeline",
+            "Soil characteristics",
+            "Recommended action",
+            "Hypothesis check",
+            "Methodology &amp; data notes",
+            "Detailed data",
+            "Crop-relative canopy",
+            "Primary signal",
+            "Next action",
         ):
             self.assertIn(marker, html)
 
-        for section_id in ("summary", "overview", "canopy", "weather", "soil", "priorities"):
-            self.assertIn(f'id="{section_id}"', html)
+        for tab in ("overview", "investigation", "relationship"):
+            self.assertIn(f'data-tab="{tab}"', html)
+            self.assertIn(f'data-tab-panel="{tab}"', html)
+        for forbidden in ("Investigation brief", "What happened?", "Explicit hypothesis tests"):
+            self.assertNotIn(forbidden, html)
         for crop in ("Soybeans", "Corn"):
             self.assertIn(f'data-crop-row="{crop}"', html)
         self.assertIn('id="crop-select"', html)
         self.assertIn('value="All crops"', html)
         self.assertIn("Corn (n=2) · descriptive only", html)
-        self.assertIn("Next-crop prediction has been removed from this primary scorecard.", html)
         self.assertIn('id="timeline-data"', html)
         self.assertIn('id="timeline-field-select"', html)
         self.assertIn("data-rc-relationship", html)
         self.assertIn("data-rc-spatial", html)
         self.assertIn("data-rc-timeline", html)
+        self.assertIn("data-hypothesis-matrix", html)
+        for hid in ("H1", "H2", "H3", "H4"):
+            self.assertIn(f'data-hypothesis="{hid}"', html)
+        self.assertIn("data-hypothesis-evidence", html)
+        self.assertIn("data-soil-chart", html)
+        self.assertIn("data-open-dialog=\"methodology\"", html)
+        self.assertIn("data-open-dialog=\"data\"", html)
+        self.assertIn('id="methodology-dialog"', html)
+        self.assertIn('id="data-dialog"', html)
 
         # Confidence badge markup must be real HTML, never an escaped span string.
         self.assertIn('<span class="badge badge--conf-high"', html)
@@ -2034,7 +2121,7 @@ class BuildHtmlTests(unittest.TestCase):
         self.assertIn("suppressed", html)
         self.assertNotIn(">nan<", html)
         self.assertNotIn(">None<", html)
-        # Recommendations expose four categories with evidence/confidence/next check.
+        # Detailed data keeps the four investigation categories and evidence fields.
         for category in (
             "Production investigation",
             "Soil score limitation",
@@ -2043,8 +2130,6 @@ class BuildHtmlTests(unittest.TestCase):
         ):
             self.assertIn(f'data-rec-category="{category}"', html)
         self.assertIn("Next check", html)
-        self.assertIn("H1", html)
-        self.assertIn("H4", html)
 
     def test_confidence_badge_escapes_text_without_escaping_markup(self) -> None:
         badge = row_crop_dashboard._confidence_badge("Low", 'sparse <scene> & "cloud"')

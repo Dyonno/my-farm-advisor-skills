@@ -47,10 +47,64 @@ def _pct(value: Any, digits: int = 1) -> str:
     return f"{_number(value, digits)}%"
 
 
-def build_field_actions(fields: pd.DataFrame) -> pd.DataFrame:
-    """Attach ranks, evidence flags, priority tier, and field-specific next checks."""
+PRIORITY_LABELS = {
+    "verify": "Verify",
+    "priority": "Priority",
+    "concern": "Concern",
+    "positive": "Positive benchmark",
+    "monitor": "Monitor",
+}
+
+MATERIALITY_THRESHOLDS: dict[str, float] = {
+    "peak_strong": -0.05,
+    "peak_moderate": -0.025,
+    "peak_positive": 0.025,
+    "iqr_excess": 0.05,
+    "decline_excess": 0.02,
+    "persistent_strong": 15.0,
+    "persistent_moderate_min": 8.0,
+    "moderate_count_for_priority": 3,
+}
+
+
+def _finite(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) else None
+
+
+def _crop_label(crop: Any) -> str:
+    text_value = str(crop or "crop")
+    return text_value.lower()
+
+
+def build_field_actions(
+    fields: pd.DataFrame,
+    thresholds: dict[str, float] | None = None,
+) -> pd.DataFrame:
+    """Attach crop-relative ranks, materiality priorities and short field actions.
+
+    Priority rules (documented in the dashboard methodology and manifest):
+
+    * Verify: low observation confidence or fewer than 5 usable scenes.
+    * Priority: a strong signal (persistent low-canopy area >=15% or
+      crop-relative peak <=-0.05) or three moderate signals.
+    * Concern: at least one moderate signal (crop-relative peak <=-0.025,
+      IQR >= same-crop median + 0.05, post-peak decline >= same-crop median
+      + 0.02 NDVI/30 d, or persistent low area >= max(8%, Q75)).
+    * Positive benchmark: crop-relative peak >= +0.025 with adequate confidence.
+    * Monitor: no material canopy/spatial trigger.
+
+    Near-median peak differences never trigger a production concern by
+    themselves, and low-confidence fields are always routed to verification.
+    """
     if fields.empty:
         return fields.copy()
+    limits = dict(MATERIALITY_THRESHOLDS)
+    if thresholds:
+        limits.update({key: float(value) for key, value in thresholds.items()})
     output = fields.copy()
     if "ndvi_rank" not in output.columns or output["ndvi_rank"].isna().all():
         output["ndvi_rank"] = output["peak_ndvi"].rank(ascending=False, method="min")
@@ -75,184 +129,399 @@ def build_field_actions(fields: pd.DataFrame) -> pd.DataFrame:
     output["vs_farm_peak_ndvi"] = output["peak_ndvi"] - farm_peak if pd.notna(farm_peak) else np.nan
     output["vs_farm_soil_score"] = output["soil_health_score"] - farm_soil if pd.notna(farm_soil) else np.nan
 
-    # Persistence thresholds are crop-relative and are only used when the field
-    # has aligned spatial observations.
-    if "persistent_low_pct" in output.columns:
-        persistent_series = pd.to_numeric(output["persistent_low_pct"], errors="coerce")
-    else:
-        persistent_series = pd.Series(np.nan, index=output.index, dtype=float)
-    persistent_threshold = (
-        max(8.0, float(persistent_series.quantile(0.75)))
-        if persistent_series.notna().any()
-        else 10.0
-    )
-
-    # Crop-relative post-peak decline benchmark: only unusually fast decline
-    # (at least 0.02 NDVI/30 d beyond the same-crop median) is a trigger.
     output["_decline_num"] = pd.to_numeric(
         output.get("post_peak_decline_per_30d", np.nan), errors="coerce"
     )
-    crop_decline_median = output.groupby(output["crop_name"].fillna("Unknown"))[
-        "_decline_num"
-    ].transform("median")
-    output["crop_decline_median_per_30d"] = crop_decline_median
+    output["_iqr_num"] = pd.to_numeric(
+        output.get("within_field_iqr_ndvi", np.nan), errors="coerce"
+    )
+    crop_groups = output.groupby(output["crop_name"].fillna("Unknown"))
+    output["crop_decline_median_per_30d"] = crop_groups["_decline_num"].transform("median")
+    output["crop_iqr_median"] = crop_groups["_iqr_num"].transform("median")
+    persistent_series = pd.to_numeric(output.get("persistent_low_pct", np.nan), errors="coerce")
+    persistent_q75 = persistent_series.quantile(0.75) if persistent_series.notna().any() else 8.0
+    persistent_threshold = max(8.0, float(persistent_q75)) if np.isfinite(persistent_q75) else 8.0
+    output["materiality_persistent_threshold_pct"] = persistent_threshold
+
+    work: list[dict[str, Any]] = []
+    for _, row in output.iterrows():
+        slug = str(row["field_slug"])
+        crop = str(row.get("crop_name", "Unknown"))
+        conf = str(row.get("observation_confidence", "n/a") or "n/a")
+        usable = _finite(row.get("ndvi_usable_scene_count"))
+        peak = _finite(row.get("peak_ndvi"))
+        dev = _finite(row.get("crop_peak_ndvi_dev"))
+        crop_peak_median = _finite(row.get("crop_peak_median"))
+        iqr = _finite(row.get("within_field_iqr_ndvi"))
+        iqr_med = _finite(row.get("crop_iqr_median"))
+        decline = _finite(row.get("post_peak_decline_per_30d"))
+        decline_med = _finite(row.get("crop_decline_median_per_30d"))
+        persistent = _finite(row.get("persistent_low_pct"))
+        stress = _finite(row.get("stress_induced_low_pct"))
+        iqr_excess = (iqr - iqr_med) if (iqr is not None and iqr_med is not None) else None
+        decline_excess = (
+            (decline - decline_med) if (decline is not None and decline_med is not None) else None
+        )
+
+        verification = conf.lower() == "low" or (usable is not None and usable < 5)
+        strong: list[str] = []
+        moderate: list[str] = []
+        if not verification:
+            if persistent is not None:
+                if persistent >= limits["persistent_strong"]:
+                    strong.append("persistent_low")
+                elif persistent >= max(limits["persistent_moderate_min"], persistent_threshold):
+                    moderate.append("persistent_low")
+            if dev is not None:
+                if dev <= limits["peak_strong"]:
+                    strong.append("peak_dev_strong")
+                elif dev <= limits["peak_moderate"]:
+                    moderate.append("peak_dev")
+            if iqr_excess is not None and iqr_excess >= limits["iqr_excess"]:
+                moderate.append("iqr_high")
+            if decline_excess is not None and decline_excess >= limits["decline_excess"]:
+                moderate.append("decline_fast")
+            if strong or len(moderate) >= int(limits["moderate_count_for_priority"]):
+                category = "priority"
+            elif moderate:
+                category = "concern"
+            elif dev is not None and dev >= limits["peak_positive"]:
+                category = "positive"
+            else:
+                category = "monitor"
+        else:
+            category = "verify"
+
+        work.append(
+            {
+                "slug": slug,
+                "crop": crop,
+                "conf": conf,
+                "usable": usable,
+                "peak": peak,
+                "dev": dev,
+                "crop_peak_median": crop_peak_median,
+                "iqr": iqr,
+                "iqr_med": iqr_med,
+                "iqr_excess": iqr_excess,
+                "decline": decline,
+                "decline_med": decline_med,
+                "decline_excess": decline_excess,
+                "persistent": persistent,
+                "stress": stress,
+                "category": category,
+                "strong": strong,
+                "moderate": moderate,
+            }
+        )
+
+    positive_candidates = [item for item in work if item["category"] == "positive"]
+    top_positive_slug = (
+        max(positive_candidates, key=lambda item: item["dev"] if item["dev"] is not None else -9.0)["slug"]
+        if positive_candidates
+        else None
+    )
 
     priorities: list[str] = []
+    labels: list[str] = []
     summaries: list[str] = []
-    detailed: list[str] = []
+    short_actions: list[str] = []
+    detailed_actions: list[str] = []
     rationales: list[str] = []
+    signals: list[str] = []
+    evidence_list: list[str] = []
     production_flags: list[bool] = []
     verification_flags: list[bool] = []
+    overview_flags: list[bool] = []
+    priority_keys: list[str] = []
+    strong_counts: list[int] = []
+    moderate_counts: list[int] = []
     potential_constraints: list[str] = []
     constraint_evidence: list[str] = []
+    material_peak: list[bool] = []
+    material_iqr: list[bool] = []
+    material_decline: list[bool] = []
+    material_persistent: list[bool] = []
 
-    for _, row in output.iterrows():
-        crop = str(row.get("crop_name", "Unknown"))
-        dev = pd.to_numeric(row.get("crop_peak_ndvi_dev"), errors="coerce")
-        confidence = str(row.get("observation_confidence", "n/a"))
-        usable = pd.to_numeric(row.get("ndvi_usable_scene_count"), errors="coerce")
-        low_conf = confidence.lower() == "low" or (np.isfinite(usable) and usable < 5)
-        decline = pd.to_numeric(row.get("post_peak_decline_per_30d"), errors="coerce")
-        persistence = pd.to_numeric(row.get("canopy_persistence_days"), errors="coerce")
-        persistent_low = pd.to_numeric(row.get("persistent_low_pct"), errors="coerce")
-        soil_gap = pd.to_numeric(row.get("largest_score_gap_points"), errors="coerce")
+    for item, (_, row) in zip(work, output.iterrows()):
+        category = item["category"]
+        crop = item["crop"]
+        conf = item["conf"]
+        usable = item["usable"]
+        dev = item["dev"]
+        peak = item["peak"]
+        iqr = item["iqr"]
+        iqr_med = item["iqr_med"]
+        decline = item["decline"]
+        decline_med = item["decline_med"]
+        persistent = item["persistent"]
+        stress = item["stress"]
+        slug = item["slug"]
+        soil_gap = _finite(row.get("largest_score_gap_points"))
         soil_label = str(row.get("largest_score_limitation", "") or "")
+        reason = str(row.get("observation_confidence_reason", "") or "")
 
-        weak_relative = bool(np.isfinite(dev) and dev <= -0.025)
-        strong_relative = bool(np.isfinite(dev) and dev >= 0.025)
-        decline_median = pd.to_numeric(row.get("crop_decline_median_per_30d"), errors="coerce")
-        high_decline = bool(
-            np.isfinite(decline)
-            and np.isfinite(decline_median)
-            and decline >= float(decline_median) + 0.02
+        evidence_bits: list[str] = []
+        if peak is not None and dev is not None:
+            crop_median_value = item["crop_peak_median"]
+            median_text = (
+                f" vs {_crop_label(crop)} median {_number(crop_median_value, 2)}"
+                if crop_median_value is not None
+                else ""
+            )
+            evidence_bits.append(
+                f"Peak NDVI {_number(peak, 2)} ({_signed(dev, 3)} vs crop median)"
+            )
+        if iqr is not None:
+            if iqr_med is not None:
+                evidence_bits.append(f"IQR {_number(iqr, 2)} (crop median {_number(iqr_med, 2)})")
+            else:
+                evidence_bits.append(f"IQR {_number(iqr, 2)}")
+        if persistent is not None:
+            evidence_bits.append(f"Persistent low area {_pct(persistent)}")
+        if stress is not None:
+            evidence_bits.append(f"Stress-induced low area {_pct(stress)}")
+        if decline is not None:
+            if decline_med is not None:
+                evidence_bits.append(
+                    f"Post-peak decline {_number(decline, 2)} NDVI/30 d (crop median {_number(decline_med, 2)})"
+                )
+            else:
+                evidence_bits.append(f"Post-peak decline {_number(decline, 2)} NDVI/30 d")
+        evidence_bits.append(f"{conf} observation confidence")
+        evidence = "; ".join(evidence_bits) + "."
+
+        if category == "verify":
+            usable_n = int(round(usable)) if usable is not None else 0
+            signal = f"Only {usable_n} usable scenes" if usable_n < 5 else "Low observation confidence"
+            action = "Verify canopy observations"
+            detailed = (
+                f"Verify Sentinel scene timing and cloud masking ({usable_n} usable scene(s), "
+                f"{conf.lower()} confidence) and compare {slug} with other {_crop_label(crop)} fields "
+                f"before treating the observed peak ({_number(peak, 2)}) as a production problem."
+            )
+            rationale = f"Data confidence {conf.lower()} with {usable_n} usable scene(s): {reason}."
+            legacy_priority = "High" if usable_n <= 4 else "Medium"
+        elif category in ("priority", "concern"):
+            if "persistent_low" in item["strong"] or "persistent_low" in item["moderate"]:
+                signal = f"{_pct(persistent)} persistent low-canopy area"
+                action = "Inspect affected zones and compare soil moisture with stronger areas."
+            elif "iqr_high" in item["moderate"]:
+                signal = f"High canopy variability (IQR {_number(iqr, 2)})"
+                action = "Check establishment uniformity and compare canopy variability across the field."
+            elif "decline_fast" in item["moderate"]:
+                signal = "Faster post-peak decline"
+                action = "Inspect stress timing and compare decline with crop peers."
+            else:
+                signal = f"Below crop median by {_number(abs(dev) if dev is not None else np.nan, 3)} NDVI"
+                action = "Scout canopy and verify the cause of weak performance."
+            detailed = f"{action} Evidence: {evidence}"
+            rationale = (
+                f"{category} materiality: {', '.join(item['strong'] + item['moderate']) or 'moderate signal'}; "
+                f"{conf.lower()} observation confidence."
+            )
+            legacy_priority = "High" if category == "priority" else "Medium"
+        elif category == "positive":
+            signal = (
+                "Highest relative peak NDVI"
+                if slug == top_positive_slug
+                else f"Above crop median ({_signed(dev, 3)})"
+            )
+            action = "Review successful practices"
+            detailed = (
+                f"Use {slug} as a positive benchmark ({_signed(dev, 3)} NDVI above the "
+                f"{_crop_label(crop)} median); review management and crop history as context."
+            )
+            rationale = f"Positive crop-relative canopy with {conf.lower()} observation confidence."
+            legacy_priority = "Maintain"
+        else:
+            signal = "Within expected range"
+            action = "Maintain current monitoring"
+            detailed = "Maintain current practices and monitor subsequent imagery."
+            rationale = "No material crop-relative, spatial or confidence trigger."
+            legacy_priority = "Maintain"
+
+        overview_flag = category in ("verify", "priority", "concern") or (
+            category == "positive" and slug == top_positive_slug
         )
-        high_persistent = bool(np.isfinite(persistent_low) and persistent_low >= persistent_threshold)
-        short_persistence = bool(np.isfinite(persistence) and persistence <= 25)
-        soil_gap_note = bool(np.isfinite(soil_gap) and soil_gap >= 6.0 and soil_label)
-
-        verification = bool(low_conf)
-        production = bool((weak_relative or high_decline or high_persistent) and not low_conf)
-        if low_conf and weak_relative:
-            # Ambiguous low-canopy field: verify observation timing before framing
-            # it as a production problem.
-            production = False
 
         constraints: list[str] = []
         constraint_bits: list[str] = []
-        if production and soil_gap_note:
+        if category in ("priority", "concern"):
             for spec in soil_metrics.COMPONENT_SPECS:
                 gap_col = f"{spec['key']}_gap_points"
                 score_col = spec["score_column"]
-                score = pd.to_numeric(row.get(score_col), errors="coerce")
-                gap = pd.to_numeric(row.get(gap_col), errors="coerce")
-                if not np.isfinite(score) or not np.isfinite(gap):
+                score = _finite(row.get(score_col))
+                gap = _finite(row.get(gap_col))
+                if score is None or gap is None:
                     continue
-                low_component = float(score) < 70.0
-                if low_component and float(gap) >= 5.0:
+                if score < 70.0 and gap >= 5.0:
                     constraints.append(spec["label"])
                     raw = row.get(spec["raw_column"], "n/a")
                     constraint_bits.append(
                         f"{spec['label']} component score {_number(score, 0)}/100 "
                         f"(gap {_number(gap, 1)} pts; raw {raw})"
                     )
+
+        priorities.append(legacy_priority)
+        labels.append(PRIORITY_LABELS[category])
+        priority_keys.append(category)
+        summaries.append(action)
+        short_actions.append(action)
+        detailed_actions.append(detailed)
+        rationales.append(rationale)
+        signals.append(signal)
+        evidence_list.append(evidence)
+        production_flags.append(category in ("priority", "concern"))
+        verification_flags.append(category == "verify")
+        overview_flags.append(bool(overview_flag))
+        strong_counts.append(len(item["strong"]))
+        moderate_counts.append(len(item["moderate"]))
         potential_constraints.append("; ".join(constraints))
         constraint_evidence.append("; ".join(constraint_bits))
+        material_peak.append("peak_dev_strong" in item["strong"] or "peak_dev" in item["moderate"])
+        material_iqr.append("iqr_high" in item["moderate"])
+        material_decline.append("decline_fast" in item["moderate"])
+        material_persistent.append(
+            "persistent_low" in item["strong"] or "persistent_low" in item["moderate"]
+        )
 
-        if verification and weak_relative:
-            priority = "High" if (np.isfinite(usable) and usable <= 4) else "Medium"
-        elif production and (weak_relative or high_decline or high_persistent):
-            priority = "High" if (np.isfinite(dev) and dev <= -0.05) or high_persistent else "Medium"
-        elif production or soil_gap_note:
-            priority = "Medium"
-        elif strong_relative and not low_conf:
-            priority = "Maintain"
-        else:
-            priority = "Maintain"
-
-        short: list[str] = []
-        actions: list[str] = []
-        reasons: list[str] = []
-        if verification:
-            short.append(f"Verify imagery timing; compare {crop} peers")
-            actions.append(
-                f"Verify Sentinel scene timing and cloud masking ({_number(usable, 0)} usable "
-                f"scene(s), {confidence.lower()} confidence) and compare {row['field_slug']} with "
-                f"the other {crop.lower()} fields before treating the observed peak "
-                f"({_number(row.get('peak_ndvi'), 2)}) as a production problem."
-            )
-            reasons.append(f"data confidence {confidence.lower()} with {_number(usable, 0)} scenes")
-        if production:
-            short.append("Investigate weak crop-relative canopy")
-            action = (
-                f"Investigate why observed peak NDVI is {_signed(dev, 2)} relative to the "
-                f"{crop.lower()} median ({_number(row.get('crop_peak_median'), 2)}); "
-            )
-            if np.isfinite(decline):
-                action += f"post-peak change is {_number(decline, 2)} NDVI / 30 days. "
-            else:
-                action += "post-peak decline is unavailable from the scene cadence. "
-            action += "Scout canopy uniformity, stand establishment and stress timing in the field."
-            actions.append(action)
-            reasons.append(
-                f"crop-relative peak deviation {_signed(dev, 2)}"
-                + (f", persistent low area {_pct(persistent_low)}" if np.isfinite(persistent_low) else "")
-            )
-        if soil_gap_note:
-            short.append(f"Review score gap: {soil_label}")
-            actions.append(
-                f"Review the Soil Health Score limitation ({soil_label}; "
-                f"{_number(soil_gap, 1)} weighted points) as a score-accounting result and confirm "
-                "the underlying property with a soil test or field check before treating it as a yield constraint."
-            )
-            reasons.append(
-                f"largest score gap {_number(soil_gap, 1)} pts from {soil_label}"
-            )
-        if constraints:
-            short.append("Test potential production constraint")
-            actions.append(
-                "Test whether the low component(s) actually limit production here "
-                f"({'; '.join(constraint_bits)}); the coincident weak canopy, decline or persistent low area "
-                "makes this a candidate constraint, not a proven one."
-            )
-            reasons.append("soil signal coincides with canopy/spatial evidence")
-        if strong_relative and not low_conf and not short:
-            short.append("Benchmark positive deviance")
-            actions.append(
-                f"Use {row['field_slug']} as a positive-deviation comparison field: it sits "
-                f"{_signed(dev, 2)} NDVI above its crop median despite a Soil Health Score of "
-                f"{_number(row.get('soil_health_score'), 1)}; review management and crop history as context."
-            )
-            reasons.append(
-                f"above crop median by {_signed(dev, 2)} with {confidence.lower()} confidence"
-            )
-        if not short:
-            short.append("Maintain & monitor")
-            actions.append(
-                "Maintain current practices and monitor subsequent imagery; no strong crop-relative "
-                "or data-confidence trigger is present in this run."
-            )
-            reasons.append("no material crop-relative or confidence trigger")
-
-        short = list(dict.fromkeys(short))
-        actions = list(dict.fromkeys(actions))
-        reasons = list(dict.fromkeys(reasons))
-        priorities.append(priority)
-        production_flags.append(production)
-        verification_flags.append(verification)
-        summaries.append("; ".join(short[:2]))
-        detailed.append(" ".join(actions[:3]))
-        rationales.append("; ".join(reasons[:3]))
-
+    output["investigation_priority"] = priority_keys
+    output["investigation_priority_label"] = labels
+    output["priority_signal"] = signals
+    output["priority_evidence"] = evidence_list
+    output["priority_action_short"] = short_actions
+    output["overview_priority_flag"] = overview_flags
+    output["priority_strong_count"] = strong_counts
+    output["priority_moderate_count"] = moderate_counts
+    output["materiality_peak_flag"] = material_peak
+    output["materiality_iqr_flag"] = material_iqr
+    output["materiality_decline_flag"] = material_decline
+    output["materiality_persistent_flag"] = material_persistent
     output["action_priority"] = priorities
     output["priority_action"] = summaries
-    output["recommended_action"] = detailed
+    output["recommended_action"] = detailed_actions
     output["action_rationale"] = rationales
     output["production_investigation_flag"] = production_flags
     output["data_verification_flag"] = verification_flags
     output["potential_production_constraints"] = potential_constraints
     output["potential_constraint_evidence"] = constraint_evidence
-    output = output.drop(columns=["_decline_num"], errors="ignore")
+    output = output.drop(columns=["_decline_num", "_iqr_num"], errors="ignore")
     return output
+
+
+def materiality_sensitivity(fields: pd.DataFrame) -> dict[str, Any]:
+    """Document thresholds and check priority stability under stricter/looser rules."""
+    if fields.empty:
+        return {
+            "thresholds": dict(MATERIALITY_THRESHOLDS),
+            "near_median_peak_fields": [],
+            "near_median_peak_flagged": [],
+            "strict_priority_counts": {},
+            "loose_priority_counts": {},
+            "strict_changed_fields": [],
+            "loose_changed_fields": [],
+        }
+    base = fields.copy()
+    base_priority = (
+        base["investigation_priority"].astype(str)
+        if "investigation_priority" in base.columns
+        else pd.Series("monitor", index=base.index)
+    )
+    dev = pd.to_numeric(base.get("crop_peak_ndvi_dev"), errors="coerce")
+    confidence = base.get("observation_confidence", pd.Series("n/a", index=base.index)).astype(str)
+    near_mask = dev.abs() < abs(float(MATERIALITY_THRESHOLDS["peak_positive"])) if dev.notna().any() else pd.Series(False, index=base.index)
+    near_fields = base.loc[near_mask, "field_slug"].astype(str).tolist()
+    near_flagged = base.loc[
+        near_mask
+        & confidence.str.lower().ne("low")
+        & base_priority.isin(["priority", "concern"])
+        & (~base.get("materiality_iqr_flag", False).astype(bool))
+        & (~base.get("materiality_decline_flag", False).astype(bool))
+        & (~base.get("materiality_persistent_flag", False).astype(bool)),
+        "field_slug",
+    ].astype(str).tolist()
+    strict = dict(MATERIALITY_THRESHOLDS)
+    strict.update(
+        {
+            "peak_strong": -0.06,
+            "peak_moderate": -0.03,
+            "peak_positive": 0.035,
+            "iqr_excess": 0.065,
+            "decline_excess": 0.025,
+            "persistent_strong": 20.0,
+            "persistent_moderate_min": 10.0,
+            "moderate_count_for_priority": 4,
+        }
+    )
+    loose = dict(MATERIALITY_THRESHOLDS)
+    loose.update(
+        {
+            "peak_strong": -0.04,
+            "peak_moderate": -0.02,
+            "peak_positive": 0.02,
+            "iqr_excess": 0.04,
+            "decline_excess": 0.015,
+            "persistent_strong": 12.0,
+            "persistent_moderate_min": 6.0,
+            "moderate_count_for_priority": 2,
+        }
+    )
+    drop_cols = [
+        "investigation_priority",
+        "investigation_priority_label",
+        "priority_signal",
+        "priority_evidence",
+        "priority_action_short",
+        "overview_priority_flag",
+        "priority_strong_count",
+        "priority_moderate_count",
+        "materiality_peak_flag",
+        "materiality_iqr_flag",
+        "materiality_decline_flag",
+        "materiality_persistent_flag",
+        "production_investigation_flag",
+        "data_verification_flag",
+        "action_priority",
+        "priority_action",
+        "recommended_action",
+        "action_rationale",
+        "potential_production_constraints",
+        "potential_constraint_evidence",
+        "crop_iqr_median",
+        "crop_decline_median_per_30d",
+        "materiality_persistent_threshold_pct",
+    ]
+    clean = base.drop(columns=[col for col in drop_cols if col in base.columns])
+    strict_result = build_field_actions(clean, thresholds=strict).set_index("field_slug")
+    loose_result = build_field_actions(clean, thresholds=loose).set_index("field_slug")
+    base_by_slug = base.set_index("field_slug")["investigation_priority"].astype(str) if "investigation_priority" in base.columns else pd.Series("monitor", index=base["field_slug"])
+    strict_changed = [
+        str(slug)
+        for slug in base_by_slug.index
+        if slug in strict_result.index and strict_result.loc[slug, "investigation_priority"] != base_by_slug.loc[slug]
+    ]
+    loose_changed = [
+        str(slug)
+        for slug in base_by_slug.index
+        if slug in loose_result.index and loose_result.loc[slug, "investigation_priority"] != base_by_slug.loc[slug]
+    ]
+    return {
+        "thresholds": dict(MATERIALITY_THRESHOLDS),
+        "rule": "near-median peak differences (<|0.025| NDVI) never trigger a concern without a spatial or decline signal; low-confidence fields are verified first",
+        "near_median_peak_fields": near_fields,
+        "near_median_peak_flagged": near_flagged,
+        "strict_priority_counts": {
+            str(key): int(value)
+            for key, value in strict_result["investigation_priority"].value_counts().items()
+        },
+        "loose_priority_counts": {
+            str(key): int(value)
+            for key, value in loose_result["investigation_priority"].value_counts().items()
+        },
+        "strict_changed_fields": strict_changed,
+        "loose_changed_fields": loose_changed,
+    }
 
 
 def build_recommendations(fields: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
@@ -269,58 +538,41 @@ def build_recommendations(fields: pd.DataFrame) -> dict[str, list[dict[str, Any]
     for _, row in fields.iterrows():
         slug = str(row["field_slug"])
         crop = str(row.get("crop_name", "Unknown"))
-        dev = pd.to_numeric(row.get("crop_peak_ndvi_dev"), errors="coerce")
-        confidence = str(row.get("observation_confidence", "n/a"))
+        conf = str(row.get("observation_confidence", "n/a"))
+        priority = str(row.get("action_priority", "Maintain"))
         if bool(row.get("data_verification_flag")):
+            usable = _finite(row.get("ndvi_usable_scene_count"))
             categories["Data verification"].append(
                 {
                     "field_slug": slug,
                     "crop_name": crop,
-                    "priority": "High" if row.get("action_priority") == "High" else "Medium",
+                    "priority": priority,
                     "trigger": (
-                        f"{_number(row.get('ndvi_usable_scene_count'), 0)} usable scene(s); "
-                        f"{confidence.lower()} observation confidence"
+                        f"{_number(usable, 0)} usable scene(s); "
+                        f"{conf.lower()} observation confidence"
                     ),
-                    "evidence": (
-                        f"Observed peak NDVI {_number(row.get('peak_ndvi'), 2)} "
-                        f"({_signed(dev, 2)} vs {crop.lower()} median); "
-                        f"confidence basis: {row.get('observation_confidence_reason', 'sparse cadence')}."
-                    ),
-                    "confidence": "Data limitation — low confidence in canopy inference",
-                    "next_check": (
-                        f"Check scene dates and cloud masking; compare with other {crop.lower()} "
-                        "fields and verify peak timing before attributing performance to soil or management."
-                    ),
+                    "evidence": str(row.get("priority_evidence", "") or ""),
+                    "confidence": "Low observation confidence — verify before interpretation",
+                    "next_check": str(row.get("recommended_action", "") or ""),
                 }
             )
         if bool(row.get("production_investigation_flag")):
-            pieces = [
-                f"crop-relative peak NDVI {_signed(dev, 2)}",
-            ]
-            if pd.notna(row.get("post_peak_decline_per_30d")):
-                pieces.append(
-                    f"post-peak change {_number(row.get('post_peak_decline_per_30d'), 2)} NDVI/30 d"
-                )
-            if pd.notna(row.get("persistent_low_pct")):
-                pieces.append(
-                    f"persistent low-canopy area {_pct(row.get('persistent_low_pct'))}"
-                )
             categories["Production investigation"].append(
                 {
                     "field_slug": slug,
                     "crop_name": crop,
-                    "priority": str(row.get("action_priority", "Medium")),
-                    "trigger": "Canopy performance below crop-relative expectation",
-                    "evidence": "; ".join(pieces) + f" ({confidence.lower()} observation confidence).",
-                    "confidence": f"{confidence} observation confidence; exploratory association",
-                    "next_check": str(row.get("recommended_action", "")),
+                    "priority": priority,
+                    "trigger": str(row.get("priority_signal", "") or ""),
+                    "evidence": str(row.get("priority_evidence", "") or ""),
+                    "confidence": f"{conf} observation confidence; exploratory association",
+                    "next_check": str(row.get("recommended_action", "") or ""),
                 }
             )
 
         soil_label = str(row.get("largest_score_limitation", "") or "")
-        soil_gap = pd.to_numeric(row.get("largest_score_gap_points"), errors="coerce")
-        if soil_label and np.isfinite(soil_gap) and soil_gap >= 6.0:
-            score = pd.to_numeric(row.get("limiting_component_score"), errors="coerce")
+        soil_gap = _finite(row.get("largest_score_gap_points"))
+        if soil_label and soil_gap is not None and soil_gap >= 6.0:
+            score = _finite(row.get("limiting_component_score"))
             categories["Soil score limitation"].append(
                 {
                     "field_slug": slug,
@@ -342,18 +594,20 @@ def build_recommendations(fields: pd.DataFrame) -> dict[str, list[dict[str, Any]
             )
         constraints = str(row.get("potential_production_constraints", "") or "")
         if constraints:
+            dev = _finite(row.get("crop_peak_ndvi_dev"))
+            persistent = _finite(row.get("persistent_low_pct"))
             categories["Potential production constraint"].append(
                 {
                     "field_slug": slug,
                     "crop_name": crop,
-                    "priority": str(row.get("action_priority", "Medium")),
+                    "priority": priority,
                     "trigger": f"Potential production constraint: {constraints}",
                     "evidence": (
                         f"{row.get('potential_constraint_evidence', '')}; crop-relative peak NDVI "
-                        f"{_signed(dev, 2)}"
+                        f"{_signed(dev, 3)}"
                         + (
-                            f"; persistent low area {_pct(row.get('persistent_low_pct'))}"
-                            if pd.notna(row.get("persistent_low_pct"))
+                            f"; persistent low area {_pct(persistent)}"
+                            if persistent is not None
                             else ""
                         )
                         + "."
@@ -366,7 +620,6 @@ def build_recommendations(fields: pd.DataFrame) -> dict[str, list[dict[str, Any]
                 }
             )
 
-    # High priorities first; deterministic field tie-break.
     order = {"High": 0, "Medium": 1, "Monitor": 2, "Review": 2, "Maintain": 3}
     for key in categories:
         categories[key].sort(

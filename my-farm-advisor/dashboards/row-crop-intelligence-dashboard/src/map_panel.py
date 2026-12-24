@@ -24,12 +24,28 @@ ESRI_ATTRIBUTION = (
     "and the GIS User Community"
 )
 
+PRIORITY_CATEGORIES: list[dict[str, Any]] = [
+    {"key": "verify", "label": "Verify data", "color": "#7456b8"},
+    {"key": "priority", "label": "Priority", "color": "#b23a2c"},
+    {"key": "concern", "label": "Concern", "color": "#c7831f"},
+    {"key": "positive", "label": "Positive", "color": "#2f7d52"},
+    {"key": "monitor", "label": "Monitor", "color": "#aeb7aa"},
+]
+
 LAYER_SPECS: list[dict[str, Any]] = [
     {
-        "label": "Crop-relative NDVI deviation",
+        "label": "Investigation priority",
+        "column": "investigation_priority",
+        "colorbar": "Investigation priority",
+        "kind": "category",
+        "categories": PRIORITY_CATEGORIES,
+        "fmt": "s",
+    },
+    {
+        "label": "Crop-relative canopy",
         "column": "crop_peak_ndvi_dev",
         "colorbar": "NDVI vs crop median",
-        "colorscale": [[0.0, "#b6533c"], [0.5, "#eef1e8"], [1.0, "#1f6f4a"]],
+        "colorscale": [[0.0, "#b6533c"], [0.5, "#eef1e8"], [1.0, "#2f7d52"]],
         "zmin": None,
         "zmax": None,
         "symmetric": True,
@@ -54,7 +70,7 @@ LAYER_SPECS: list[dict[str, Any]] = [
         "fmt": ".1f",
     },
     {
-        "label": "Within-field NDVI variability",
+        "label": "Within-field variability",
         "column": "within_field_iqr_ndvi",
         "colorbar": "Within-field IQR",
         "colorscale": [[0.0, "#eaf2ec"], [0.5, "#e0a24d"], [1.0, "#943d2f"]],
@@ -81,25 +97,15 @@ LAYER_SPECS: list[dict[str, Any]] = [
         "fmt": ".1f",
     },
     {
-        "label": "Observation confidence",
-        "column": "observation_confidence_score",
-        "colorbar": "Confidence 0–100",
-        "colorscale": [[0.0, "#f3ddd5"], [0.5, "#e5c576"], [1.0, "#3d8a63"]],
-        "zmin": 0.0,
-        "zmax": 100.0,
-        "fmt": ".0f",
-    },
-    {
-        "label": "Investigation priority",
-        "column": "investigation_priority_score",
-        "colorbar": "Priority score 0–100",
-        "colorscale": [[0.0, "#e7efe5"], [0.5, "#e4b25c"], [1.0, "#a83c2b"]],
-        "zmin": 0.0,
-        "zmax": 100.0,
-        "fmt": ".0f",
+        "label": "Median slope",
+        "column": "slope_percent_p50",
+        "colorbar": "Median slope (%)",
+        "colorscale": [[0.0, "#e9f0e8"], [0.5, "#d7b66e"], [1.0, "#8f5a35"]],
+        "zmin": None,
+        "zmax": None,
+        "fmt": ".2f",
     },
 ]
-
 
 def _escape(value: Any) -> str:
     return html.escape(str(value), quote=True)
@@ -207,6 +213,7 @@ def build_payload(
         if bool(row.get("data_verification_flag", False)):
             priority_score += 4.0
         priority_score = min(100.0, priority_score)
+        priority_key = str(row.get("investigation_priority", "monitor") or "monitor")
         payload_fields.append(
             {
                 "id": boundary_id,
@@ -226,6 +233,7 @@ def build_payload(
                 "within_field_iqr_ndvi": _safe_number(row.get("within_field_iqr_ndvi")),
                 "persistent_low_pct": _safe_number(row.get("persistent_low_pct")),
                 "stress_induced_low_pct": _safe_number(row.get("stress_induced_low_pct")),
+                "slope_percent_p50": _safe_number(row.get("slope_percent_p50")),
                 "observation_confidence": confidence,
                 "observation_confidence_score": confidence_score,
                 "post_peak_decline_per_30d": _safe_number(row.get("post_peak_decline_per_30d")),
@@ -233,12 +241,32 @@ def build_payload(
                 "largest_score_limitation": str(row.get("largest_score_limitation", "") or ""),
                 "action_priority": priority,
                 "investigation_priority_score": priority_score,
+                "investigation_priority": priority_key,
+                "investigation_priority_label": str(
+                    row.get("investigation_priority_label", "Monitor") or "Monitor"
+                ),
+                "priority_signal": str(row.get("priority_signal", "") or ""),
+                "priority_action_short": str(row.get("priority_action_short", "") or ""),
                 "geometry": geometry,
             }
         )
 
     layers: list[dict[str, Any]] = []
     for spec in LAYER_SPECS:
+        if spec.get("kind") == "category":
+            layers.append(
+                {
+                    "label": spec["label"],
+                    "colorbar": spec["colorbar"],
+                    "column": spec["column"],
+                    "kind": "category",
+                    "categories": spec.get("categories", []),
+                    "min": 0,
+                    "max": 1,
+                    "fmt": "s",
+                }
+            )
+            continue
         column = spec["column"]
         valid_values = [
             float(field[column])
@@ -288,10 +316,17 @@ def build_payload(
     }
 
 
-def _initial_legend_html(layer: dict[str, Any]) -> tuple[str, str, str]:
+def _legend_body_html(layer: dict[str, Any]) -> str:
+    if layer.get("kind") == "category":
+        items = "".join(
+            f'<span class="rc-map__legend-cat"><i style="background:{_escape(item["color"])}"></i>'
+            f'{_escape(item["label"])}</span>'
+            for item in layer.get("categories", [])
+        )
+        return f'<div class="rc-map__legend-cats">{items}</div>'
     stops = layer["colorscale"]
     gradient = ", ".join(
-        f"{stop[1]} {round(float(position) * 100)}%" for position, stop in stops
+        f"{stop[1]} {round(float(stop[0]) * 100)}%" for stop in stops
     )
     ticks = [
         layer["max"],
@@ -299,10 +334,15 @@ def _initial_legend_html(layer: dict[str, Any]) -> tuple[str, str, str]:
         layer["min"],
     ]
     values_html = "".join(
-        f"<span>{_escape(_format_value(value, layer['fmt']))}</span>"
+        f'<span class="rc-map__legend-tick">{_escape(_format_value(value, layer["fmt"]))}</span>'
         for value in ticks
     )
-    return _escape(layer["colorbar"]), gradient, values_html
+    return (
+        '<div class="rc-map__legend-scale">'
+        f'<span class="rc-map__legend-bar" style="background: linear-gradient(to top, {gradient});"></span>'
+        f'<span class="rc-map__legend-values">{values_html}</span>'
+        "</div>"
+    )
 
 
 def build_map_panel(
@@ -325,9 +365,9 @@ def build_map_panel(
             f'aria-pressed="{"true" if active else "false"}">'
             f'{_escape(layer["label"])}</button>'
         )
-    legend_title, legend_gradient, legend_values = _initial_legend_html(
-        payload["layers"][0]
-    )
+    legend_title = _escape(payload["layers"][0]["colorbar"])
+    legend_body = _legend_body_html(payload["layers"][0])
+    legend_class = "rc-map__legend rc-map__legend--categories" if payload["layers"][0].get("kind") == "category" else "rc-map__legend"
 
     return f"""<div class="rc-map" id="field-map" data-rc-map>
   <div class="rc-map__viewport" data-rc-viewport tabindex="0" role="application" aria-label="Interactive {int(year)} field-boundary map on an Esri World Imagery basemap">
@@ -339,12 +379,9 @@ def build_map_panel(
       <button type="button" data-zoom="out" aria-label="Zoom out" title="Zoom out">−</button>
       <button type="button" data-zoom="reset" aria-label="Reset to field extent" title="Fit fields">⌂</button>
     </div>
-    <div class="rc-map__legend" data-rc-legend>
+    <div class="{legend_class}" data-rc-legend>
       <div class="rc-map__legend-title" data-rc-legend-title>{legend_title}</div>
-      <div class="rc-map__legend-scale">
-        <span class="rc-map__legend-bar" data-rc-legend-bar style="background: linear-gradient(to top, {legend_gradient});"></span>
-        <span class="rc-map__legend-values" data-rc-legend-values>{legend_values}</span>
-      </div>
+      <div data-rc-legend-body>{legend_body}</div>
     </div>
     <div class="rc-map__attribution" data-rc-attribution>{_escape(payload["basemap"]["attribution"])}</div>
     <div class="rc-map__tooltip" data-rc-tooltip hidden></div>
@@ -376,6 +413,7 @@ MAP_CSS = """
 .rc-map__fields { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
 .rc-map__fields .rc-field { pointer-events: visiblePainted; cursor: pointer; transition: fill 0.18s ease; }
 .rc-map__fields .rc-field:hover { filter: drop-shadow(0 0 5px rgba(255, 255, 255, 0.9)) brightness(1.08); }
+.rc-map__fields .rc-map__field-label { font-size: 10px; font-weight: 700; fill: #1f2a24; paint-order: stroke; stroke: rgba(255, 255, 255, 0.92); stroke-width: 2.6px; stroke-linejoin: round; pointer-events: auto; cursor: pointer; user-select: none; }
 .rc-map__layers {
   position: absolute; top: 12px; left: 12px; z-index: 3;
   display: flex; flex-wrap: wrap; gap: 6px; max-width: calc(100% - 130px);
@@ -406,15 +444,19 @@ MAP_CSS = """
 .rc-map__zoom button:hover { background: #f3f8f2; border-color: #9eb4a3; }
 .rc-map__zoom button:focus-visible { outline: 2px solid var(--green-500); outline-offset: 2px; }
 .rc-map__legend {
-  position: absolute; top: 72px; right: 14px; z-index: 3; width: 98px;
-  padding: 9px 10px 10px; border-radius: 10px; background: rgba(255, 255, 255, 0.92);
+  position: absolute; top: 62px; right: 12px; z-index: 3; width: 92px;
+  padding: 8px 9px 9px; border-radius: 10px; background: rgba(255, 255, 255, 0.92);
   border: 1px solid rgba(214, 223, 216, 0.95); box-shadow: 0 4px 14px rgba(23, 61, 43, 0.14);
   backdrop-filter: blur(4px);
 }
-.rc-map__legend-title { font-size: 10.5px; font-weight: 800; color: var(--green-900); margin-bottom: 7px; line-height: 1.25; }
+.rc-map__legend--categories { width: 132px; }
+.rc-map__legend-title { font-size: 10px; font-weight: 800; color: var(--green-900); margin-bottom: 6px; line-height: 1.25; }
 .rc-map__legend-scale { display: flex; align-items: stretch; gap: 7px; }
-.rc-map__legend-bar { display: block; width: 12px; height: 150px; border-radius: 3px; border: 1px solid rgba(31, 42, 36, 0.15); flex: 0 0 auto; }
+.rc-map__legend-bar { display: block; width: 12px; height: 132px; border-radius: 3px; border: 1px solid rgba(31, 42, 36, 0.15); flex: 0 0 auto; }
 .rc-map__legend-values { display: flex; flex-direction: column; justify-content: space-between; font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; line-height: 1; padding: 1px 0; }
+.rc-map__legend-cats { display: grid; gap: 5px; }
+.rc-map__legend-cat { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--ink); line-height: 1.15; }
+.rc-map__legend-cat i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex: 0 0 auto; }
 .rc-map__attribution {
   position: absolute; right: 8px; bottom: 7px; z-index: 3; max-width: 55%;
   padding: 3px 6px; border-radius: 4px; background: rgba(18, 30, 23, 0.62);
@@ -454,8 +496,8 @@ MAP_JS = r"""
   var svg = root.querySelector('[data-rc-fields]');
   var layersEl = root.querySelector('[data-rc-layers]');
   var legendTitle = root.querySelector('[data-rc-legend-title]');
-  var legendBar = root.querySelector('[data-rc-legend-bar]');
-  var legendValues = root.querySelector('[data-rc-legend-values]');
+  var legendEl = root.querySelector('[data-rc-legend]');
+  var legendBody = root.querySelector('[data-rc-legend-body]');
   var attribution = root.querySelector('[data-rc-attribution]');
   var tooltip = root.querySelector('[data-rc-tooltip]');
   if (!viewport || !tilesEl || !svg || !layersEl || !tooltip) { return; }
@@ -494,7 +536,17 @@ MAP_JS = r"""
     return [(number >> 16) & 255, (number >> 8) & 255, number & 255];
   }
 
+  function categoryColor(value, layer) {
+    var key = String(value || 'monitor');
+    var categories = layer.categories || [];
+    for (var i = 0; i < categories.length; i += 1) {
+      if (String(categories[i].key) === key) { return categories[i].color; }
+    }
+    return '#aeb7aa';
+  }
+
   function colorFor(value, layer) {
+    if (layer && layer.kind === 'category') { return categoryColor(value, layer); }
     if (value === null || value === undefined || !isFinite(Number(value))) { return '#aeb7aa'; }
     var stops = layer.colorscale || [[0, '#eef2ea'], [1, '#1f5f2e']];
     var t = layer.max === layer.min ? 0.5 : (Number(value) - layer.min) / (layer.max - layer.min);
@@ -582,6 +634,22 @@ MAP_JS = r"""
     return '';
   }
 
+  function geometryCentroid(geometry) {
+    if (!geometry || !geometry.coordinates) { return null; }
+    var lons = [], lats = [];
+    function walk(coords) {
+      if (!Array.isArray(coords)) { return; }
+      if (coords.length >= 2 && typeof coords[0] === 'number' && typeof coords[1] === 'number') {
+        lons.push(Number(coords[0])); lats.push(Number(coords[1])); return;
+      }
+      coords.forEach(walk);
+    }
+    walk(geometry.coordinates);
+    if (!lons.length) { return null; }
+    return [lons.reduce(function (a, b) { return a + b; }, 0) / lons.length,
+      lats.reduce(function (a, b) { return a + b; }, 0) / lats.length];
+  }
+
   function formatSigned(value, digits) {
     if (value === null || value === undefined || !isFinite(Number(value))) { return '—'; }
     var number = Number(value);
@@ -595,7 +663,12 @@ MAP_JS = r"""
       record.path.setAttribute('stroke', selected ? '#ffe08a' : '#ffffff');
       record.path.setAttribute('stroke-width', selected ? '4.2' : '1.8');
       if (selected) { record.path.parentNode.appendChild(record.path); }
+      if (record.label) {
+        record.label.setAttribute('fill', selected ? '#173d2b' : '#1f2a24');
+        record.label.setAttribute('font-weight', selected ? '800' : '700');
+      }
     });
+    if (labelGroup && labelGroup.parentNode === svg) { svg.appendChild(labelGroup); }
   }
 
   function applyCropFilter(crop) {
@@ -604,10 +677,16 @@ MAP_JS = r"""
       var visible = state.crop === 'All crops' || String(record.field.crop) === String(state.crop);
       record.path.style.display = visible ? '' : 'none';
       record.path.style.pointerEvents = visible ? 'visiblePainted' : 'none';
+      if (record.label) {
+        record.label.style.display = visible ? '' : 'none';
+        record.label.style.pointerEvents = visible ? 'auto' : 'none';
+      }
     });
   }
 
   var pathRecords = [];
+  var labelGroup = document.createElementNS(SVG_NS, 'g');
+  labelGroup.setAttribute('class', 'rc-map__labels');
   payload.fields.forEach(function (field) {
     var path = document.createElementNS(SVG_NS, 'path');
     path.setAttribute('class', 'rc-field');
@@ -632,8 +711,27 @@ MAP_JS = r"""
       }));
     });
     svg.appendChild(path);
-    pathRecords.push({ field: field, path: path });
+    var centroid = geometryCentroid(field.geometry);
+    var label = null;
+    if (centroid) {
+      label = document.createElementNS(SVG_NS, 'text');
+      label.setAttribute('class', 'rc-map__field-label');
+      label.setAttribute('data-field-label', field.slug);
+      label.setAttribute('x', '0');
+      label.setAttribute('y', '0');
+      label.textContent = field.slug;
+      label.addEventListener('click', function (event) {
+        event.stopPropagation();
+        selectPath(field.slug);
+        window.dispatchEvent(new CustomEvent('rc-field-select', {
+          detail: { slug: field.slug, source: 'map' }
+        }));
+      });
+      labelGroup.appendChild(label);
+    }
+    pathRecords.push({ field: field, path: path, label: label, centroid: centroid });
   });
+  svg.appendChild(labelGroup);
 
   window.addEventListener('rc-field-select', function (event) {
     var slug = event && event.detail ? event.detail.slug : '';
@@ -650,17 +748,14 @@ MAP_JS = r"""
       ? 'n/a' : formatValue(field.persistent_low_pct, '.0f') + '%';
     tooltip.innerHTML =
       '<strong>' + escapeHtml(field.slug) + '</strong> · ' + escapeHtml(field.crop) + '<br>' +
-      formatValue(field.area_acres, '.0f') + ' acres · ' + escapeHtml(payload.year) + ' CDL purity ' +
-      formatValue(field.crop_purity_pct, '.1f') + '%<br>' +
-      'Peak NDVI: ' + formatValue(field.peak_ndvi, '.2f') +
-      ' (' + formatSigned(field.crop_peak_ndvi_dev, 2) + ' vs crop median)<br>' +
-      'Observation confidence: ' + escapeHtml(confidence) + '<br>' +
-      'Within-field IQR: ' + formatValue(field.within_field_iqr_ndvi, '.2f') +
-      ' · persistent low: ' + persistent + '<br>' +
-      'Soil Health Score: ' + formatValue(field.soil_health_score, '.1f') + ' / 100' +
-      (field.largest_score_limitation ? ' · score limitation: ' + escapeHtml(field.largest_score_limitation) : '') +
-      '<br>AWC: ' + formatValue(field.total_aws_inches, '.1f') + ' in · OM: ' +
-      formatValue(field.avg_om_pct, '.1f') + '%';
+      'Investigation: ' + escapeHtml(field.investigation_priority_label || 'Monitor') +
+      (field.priority_signal ? ' — ' + escapeHtml(field.priority_signal) : '') + '<br>' +
+      formatValue(field.area_acres, '.0f') + ' acres · ' +
+      formatValue(field.peak_ndvi, '.2f') + ' peak NDVI (' +
+      formatSigned(field.crop_peak_ndvi_dev, 2) + ' vs crop median)<br>' +
+      'Observation confidence: ' + escapeHtml(confidence) +
+      ' · Soil Health Score ' + formatValue(field.soil_health_score, '.1f') + '/100' +
+      (field.priority_action_short ? '<br><em>' + escapeHtml(field.priority_action_short) + '</em>' : '');
     positionTooltip(event);
   }
 
@@ -742,19 +837,28 @@ MAP_JS = r"""
 
   function updateLegend(layer) {
     if (legendTitle) { legendTitle.textContent = layer.colorbar; }
-    if (legendBar) {
-      var stops = layer.colorscale || [];
-      var css = 'linear-gradient(to top, ' + stops.map(function (stop) {
-        return stop[1] + ' ' + Math.round(Number(stop[0]) * 100) + '%';
-      }).join(', ') + ')';
-      legendBar.style.background = css;
+    if (legendEl) {
+      legendEl.classList.toggle('rc-map__legend--categories', layer.kind === 'category');
     }
-    if (legendValues) {
-      var ticks = [layer.max, (layer.min + layer.max) / 2, layer.min];
-      legendValues.innerHTML = ticks.map(function (value) {
-        return '<span>' + escapeHtml(formatValue(value, layer.fmt)) + '</span>';
-      }).join('');
+    if (!legendBody) { return; }
+    if (layer.kind === 'category') {
+      var categories = layer.categories || [];
+      legendBody.innerHTML = '<div class="rc-map__legend-cats">' + categories.map(function (item) {
+        return '<span class="rc-map__legend-cat"><i style="background:' + escapeHtml(item.color) + '"></i>' +
+          escapeHtml(item.label) + '</span>';
+      }).join('') + '</div>';
+      return;
     }
+    var stops = layer.colorscale || [];
+    var css = 'linear-gradient(to top, ' + stops.map(function (stop) {
+      return stop[1] + ' ' + Math.round(Number(stop[0]) * 100) + '%';
+    }).join(', ') + ')';
+    var ticks = [layer.max, (layer.min + layer.max) / 2, layer.min];
+    legendBody.innerHTML = '<div class="rc-map__legend-scale">' +
+      '<span class="rc-map__legend-bar" style="background:' + css + ';"></span>' +
+      '<span class="rc-map__legend-values">' + ticks.map(function (value) {
+        return '<span class="rc-map__legend-tick">' + escapeHtml(formatValue(value, layer.fmt)) + '</span>';
+      }).join('') + '</span></div>';
   }
 
   function draw() {
@@ -766,6 +870,12 @@ MAP_JS = r"""
     pathRecords.forEach(function (record) {
       record.path.setAttribute('d', geometryPath(record.field.geometry, scale));
       record.path.setAttribute('fill', colorFor(record.field[layer.column], layer));
+      if (record.label && record.centroid) {
+        var point = screenPoint(record.centroid[0], record.centroid[1], scale);
+        record.label.setAttribute('x', point[0].toFixed(1));
+        record.label.setAttribute('y', (point[1] - 4).toFixed(1));
+        record.label.setAttribute('text-anchor', 'middle');
+      }
     });
     updateLegend(layer);
   }

@@ -570,29 +570,29 @@ and is hosted at <https://dashboard.renfrewgrazing.com> (private, Cloudflare
 Access email + PIN gated).
 
 It discovers every farm under a grower and integrates all of that grower's
-fields into one interactive Plotly investigation. The page opens with a
-four-question executive brief and four explicit hypothesis cards (H1–H4), then
-runs through five sections: **01 Farm overview** (field-boundary map with eight
-metric layers and crop-relative scorecard), **02 Crop performance and
-variability** (NDVI curves, crop-relative deviation, CDL history, within-field
-variability, chronic vs stress-induced low area, canopy metrics with
-observation confidence, and a field-linked spatial explorer), **03
-Environmental influences** (field-linked NDVI/rainfall/temperature timeline,
-H3 weather-timing verdict, seasonal precipitation/GDD, cumulative
-precipitation, weather baseline and profiles), **04 Soil constraints and
-relationships** (largest soil score limitation, score-limitation vs production
-constraint, weighted soil components, guardrailed relationship explorer and
-sensitivity findings), and **05 Management priorities** (Production
-investigation, Soil score limitation, Potential production constraint, and Data
-verification recommendations). A crop selector filters rows, map fields,
-relationships, and recommendations; Corn is descriptive only (n=3). Soil
-Health Score remains a transparent 0–100 weighted index; sample rules require
-≥6 complete pairs for correlations; and all numbers are also written to 12
-supporting CSVs and `manifest.json`. By default it analyzes the IA grower
-(`ia-demo-grower`): 10 fields on `ia-demo-farm`, 6,409.2 acres, for analysis
-year 2023, with spatial persistence available on 8/10 fields and H1
-Unsupported, H2–H4 Partially supported. A `--farm` flag optionally restricts a
-run to one farm.
+fields into one interactive Plotly investigation with three views. **Farm
+overview** answers “Where should I look?” with four reference indicators
+(rainfall, extreme-heat days, peak canopy, imagery confidence), an
+investigation-priority map, a crop-relative diverging comparison with the
+low-confidence field clipped/hatched, and a short priority table using
+materiality rules (Verify / Priority / Concern / Positive). **Field
+investigation** answers “What’s happening here?” with a field selector, four
+metrics, paired within-field canopy/persistent-low maps, a full-width
+NDVI/rainfall/temperature timeline, soil comparisons vs farm median with target
+bands, and one short recommended action. **Relationship analysis** answers
+“What might explain it?” with a guardrailed scatter, compact evidence strip and
+evidence status, and an interactive H1–H4 hypothesis matrix. Methodology,
+formulas, thresholds, sample rules, sources and identifiers sit behind a
+one-click dialog; full tables, detailed recommendation categories and nine
+supporting charts sit behind a Detailed data dialog. A crop selector links all
+views; Corn is descriptive only (n=3). Soil Health Score remains a transparent
+0–100 weighted index; correlations require ≥6 complete pairs; and all numbers
+are written to 12 supporting CSVs and `manifest.json`. By default it analyzes
+the IA grower (`ia-demo-grower`): 10 fields on `ia-demo-farm`, 6,409.2 acres,
+analysis year 2023, with spatial persistence on 8/10 fields, H1 Unsupported,
+H2–H4 Partially supported, and overview priorities `ia-r2` Verify, `ia-r9`
+Priority, `ia-r10` Concern and `ia-r5` Positive benchmark. A `--farm` flag
+optionally restricts a run to one farm.
 
 Run from the repository root after the runtime is installed and the IA layers
 are available (`plotly>=5.18` is installed into the runtime venv by the
@@ -616,11 +616,13 @@ Outputs are written to
 `${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/row-crop-intelligence/<grower>/<year>/`
 (interactive HTML, 12 supporting CSVs, and `manifest.json`) and stay out of
 Git. The 2023 IA run reports 80 usable 2023 Sentinel scenes (1 low-valid scene
-excluded), average peak NDVI 0.638, average Soil Health Score 79.3/100,
-season weather 509 mm precipitation / 1,956 GDD, spatial persistence on 8/10
-fields, and 3 distinct weather profiles. H1 is Unsupported; H2, H3, and H4 are
+excluded), average peak NDVI 0.638, average Soil Health Score 79.3/100, season
+weather 509 mm precipitation / 1,956 GDD, spatial persistence on 8/10 fields,
+and 3 distinct weather profiles. H1 is Unsupported; H2, H3, and H4 are
 Partially supported. Low-confidence `ia-r2` has post-peak decline and
-persistence suppressed at source.
+persistence suppressed at source. Materiality validation (no peak-only flags
+for near-median fields and strict/loose sensitivity change sets) is recorded in
+`manifest.json`.
 
 Full project write-up, dataset description, dashboard explanation, analytical
 interpretation, methods, and limitations:
