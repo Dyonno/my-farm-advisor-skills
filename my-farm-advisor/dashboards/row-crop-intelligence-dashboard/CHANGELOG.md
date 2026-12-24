@@ -66,7 +66,8 @@ and grower/farm scope intact.
 
 ### Outputs and verification
 
-- Runtime now writes 13 outputs: HTML + 12 CSVs (adds
+- Runtime now records 13 manifest outputs — the HTML plus 12 CSVs — and
+  writes `manifest.json` alongside them (adds
   `spatial_scene_metrics_2023.csv`, `weather_event_metrics_2023.csv`,
   `weather_scene_intervals_2023.csv`, `relationship_sensitivity_2023.csv`,
   `hypotheses_2023.csv`) + `manifest.json`.
