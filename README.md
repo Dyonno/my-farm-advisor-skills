@@ -567,7 +567,9 @@ end in 2023.
 under My Farm Advisor. It lives at
 [`dashboards/row-crop-intelligence-dashboard/`](my-farm-advisor/dashboards/row-crop-intelligence-dashboard/README.md)
 and is hosted at <https://dashboard.renfrewgrazing.com> (private, Cloudflare
-Access email + PIN gated).
+Access, email + one-time PIN gated). Authorised instructor emails are on the
+Access allow policy—enter an authorised email at the sign-in page to receive a
+PIN. The generated self-contained HTML file is the offline fallback.
 
 It discovers every farm under a grower and integrates all of that grower's
 fields into one interactive Plotly investigation with three views. **Farm

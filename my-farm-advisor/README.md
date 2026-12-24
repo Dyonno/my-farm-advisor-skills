@@ -318,7 +318,9 @@ commands, tests, and limitations are documented in the dashboard
 write-up is in
 [`Supplementary Dashboard Info.md`](../Supplementary%20Dashboard%20Info.md) and
 the AI usage record is in [`AI_USAGE.md`](../AI_USAGE.md). The dashboard is
-hosted at <https://dashboard.renfrewgrazing.com> (private, Cloudflare Access).
+hosted at <https://dashboard.renfrewgrazing.com> (private, Cloudflare Access,
+email + one-time PIN gated; authorised instructor emails are on the Access
+allow policy—enter an authorised email at sign-in to receive a PIN).
 
 ## Typical Workflow
 

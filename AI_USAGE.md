@@ -122,6 +122,8 @@ browser interaction checks.
 - **Hosting check:** rebuilt the Cloudflare Access-gated static portal so it
   publishes only the Row Crop Intelligence dashboard; verified locally that
   the new HTML is served with matching SHA-256 and legacy URLs return 404.
+  Authorised instructor emails were added to the Access allow policy, and the
+  author verified live hosting and access after publishing the final build.
 
 ## Human responsibility and limits
 

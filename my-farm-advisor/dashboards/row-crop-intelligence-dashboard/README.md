@@ -32,7 +32,8 @@ Project write-up, dataset description, analytical interpretation, and
 limitations: [`Supplementary Dashboard Info.md`](../../../Supplementary%20Dashboard%20Info.md).
 AI usage and verification record: [`AI_USAGE.md`](../../../AI_USAGE.md).
 Hosted dashboard: <https://dashboard.renfrewgrazing.com> (private, Cloudflare
-Access email + PIN gated).
+Access, email + one-time PIN gated; authorised instructor emails are on the
+Access allow policy—enter an authorised email at sign-in to receive a PIN).
 
 ## Layout
 

@@ -18,8 +18,10 @@ one presentation-ready page for an Iowa grower.
   is retained in detailed data, evidence and methodology
 - **Reusable skill:** [`my-farm-advisor/dashboards/row-crop-intelligence-dashboard/`](my-farm-advisor/dashboards/row-crop-intelligence-dashboard/README.md)
 - **Hosted dashboard:** <https://dashboard.renfrewgrazing.com> (Cloudflare
-  Access, email + PIN gated; the landing page links only to the Row Crop
-  Intelligence dashboard, and the nine legacy dashboards were removed)
+  Access, email + one-time PIN gated; authorised instructor emails are on the
+  Access allow policy—enter an authorised email at sign-in to receive a PIN;
+  the landing page links only to the Row Crop Intelligence dashboard, and the
+  nine legacy dashboards were removed)
 - **Generated runtime artifact:**
   `${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/row-crop-intelligence/ia-demo-grower/2023/ia-demo-grower_2023_row_crop_intelligence_dashboard.html`
 
@@ -279,6 +281,42 @@ Key prespecified pairs in this run:
 | AWC vs post-peak decline | r=+0.04 (n=9), LOO −0.21 to +0.24 | No directional support for H1. |
 | Within-field IQR vs crop-relative peak | r=+0.31 (n=8), LOO −0.59 to +0.43; without `ia-r2` −0.59 | Sign unstable; H4 evidence mixed. |
 
+### Which variables appear most important?
+
+This dataset does **not** identify a single robustly dominant explanatory
+variable, and the dashboard deliberately avoids ranking variables by
+correlation strength. Read as a decision-support question, the evidence falls
+into three tiers:
+
+1. **Most decision-relevant — within-field condition and its confidence.**
+   Persistent low-canopy area (`ia-r9`, 29.9%), within-field canopy IQR
+   (`ia-r10`, 0.222), post-peak decline (`ia-r10`, 0.30 NDVI/30 d) and imagery
+   confidence are the variables that most directly locate a field problem and
+   determine whether it is material. They are outcome/condition indicators, not
+   causal drivers, but they set the precedence order: Verify `ia-r2`, then
+   investigate `ia-r9` and `ia-r10`.
+2. **Important context, not a cross-field driver — weather.** The hot, dry 2023
+   season (509 mm rainfall, −17%; 11.9 extreme-heat days, +108%) and the H3
+   interval evidence (stressed intervals decline −0.233/30 d vs −0.004) make
+   weather a plausible stress amplifier. It cannot be ranked as an explanatory
+   variable here because only three distinct seasonal weather profiles exist
+   across the ten fields, and H3 is confounded with senescence (Low confidence).
+3. **Suggested soil/terrain candidates are weak or fragile.** Organic matter vs
+   peak NDVI is strong only with `ia-r2` included (r=−0.58, n=10) and weakens to
+   −0.17 without it. Soil Health Score has a weak negative association with
+   crop-relative peak (r=−0.11) and only a weak positive association with
+   season mean (r=+0.23). AWC has no supported directional signal for H1
+   (r=+0.04 for decline, n=9). Within-field IQR vs crop-relative peak changes
+   sign when `ia-r2` is excluded (+0.31 to −0.59). These variables should guide
+   follow-up measurements, not be treated as established drivers.
+
+In short: **if “most important” means what should direct attention first, the
+spatial canopy-pattern metrics and observation confidence qualify; if it means
+which soil or weather variable explains production, this run does not
+establish one.** Field verification of `ia-r9` and `ia-r10`, plus checking the
+`ia-r2` scene record before interpreting its canopy, is the defensible next
+step.
+
 ### Important caveats
 
 - Across-field relationships with n=10 (or 7 Soybeans, 8 spatial) are
@@ -331,17 +369,52 @@ export DATA_PIPELINE_DATA_ROOT=/absolute/runtime/root
 ```
 
 The hosted site at <https://dashboard.renfrewgrazing.com> is a private,
-Cloudflare Access (email + PIN) gated static portal. `build_portal.py` in the
-portal workspace publishes only the Row Crop Intelligence dashboard from
+Cloudflare Access (email + one-time PIN) gated static portal. Authorised
+instructor emails are on the Access allow policy; at the sign-in page, enter an
+authorised email and use the one-time PIN sent by Cloudflare. Personal email
+addresses are not recorded in this public repository. If Access is unavailable,
+the generated self-contained HTML file listed under “Generated runtime
+artifact” is the functional offline fallback. Live hosting with authorised
+instructor access was verified after publishing the final build.
+
+`build_portal.py` in the portal workspace publishes only the Row Crop
+Intelligence dashboard from
 `${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/row-crop-intelligence/`;
 the nine legacy farm reports and grower maps were removed from the served site.
 
 ## AI usage documentation
 
-A concise summary is in [`AI_USAGE.md`](AI_USAGE.md). In brief, an AI coding
-assistant was used for pair-programming code changes, debugging, visual layout
-ideas, documentation drafting and adversarial review prompts. All analytical
-methods, numbers and outputs were generated deterministically from the runtime
-data and verified with 45 unit tests, the repository validator, dry-runs,
-runtime regeneration, headless-browser interaction checks and local portal
-checks; see [`AI_USAGE.md`](AI_USAGE.md) for details.
+The full record is in [`AI_USAGE.md`](AI_USAGE.md). **Tools:** an AI coding
+assistant (OpenCode) was used interactively as a pair-programming, review and
+documentation aid; it was not used as an unreviewed source of analytical
+logic. Formulas, materiality rules and hypothesis verdicts remain explicit in
+readable Python modules and are documented in the skill README/GUIDE, the
+dashboard Methodology dialog and `manifest.json`.
+
+**Where AI assisted:** code scaffolding and refactoring; debugging; test
+generation; implementation of crop-relative canopy metrics, observation
+confidence, spatial persistence, relationship guardrails and H1–H4 verdicts;
+the materiality priority rules and threshold-sensitivity validation; the
+three-view layout, dialogs and interaction/accessibility fixes; and drafting
+of repository documentation. AI review prompts were also used to challenge
+presentation and interpretation choices—for example, sparse-scene false
+conclusions, H3 senescence confounding, three-profile weather limits, Corn
+n=3 limits and near-median peaks flagged as problems.
+
+**How outputs were verified:** all analytical results are computed
+deterministically from the runtime data at generation time and written to the
+HTML, 12 CSVs and `manifest.json`. Verification comprised 45 unit tests; the
+repository validator (44 pass, 0 warn, 0 fail); a clean runtime regeneration
+for `ia-demo-grower` / 2023 (10 fields, 6,409.2 acres, 80 usable scenes of 81);
+manifest checks of priority counts, hypothesis verdicts and materiality
+sensitivity; static HTML content checks; and headless Chromium tests of tabs,
+map/priority click-through, spatial maps and unavailable state, timeline and
+deficit toggle, soil chart, crop filtering, relationship evidence, H1–H4
+interactions, both dialogs and hash deep links. The portal build was checked
+against the runtime dashboard HTML with matching SHA-256, legacy URLs were
+confirmed to return 404, and live hosting with authorised instructor access was
+verified. **Limits:** AI can produce plausible but incorrect code or prose. The
+author remains responsible for reviewing methods, checking interpretations
+against agronomic sense and validating field decisions; the dashboard states
+confidence, treats soil-score gaps as score accounting and avoids causal
+claims.
