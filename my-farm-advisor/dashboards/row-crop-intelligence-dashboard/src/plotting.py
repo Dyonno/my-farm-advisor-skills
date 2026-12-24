@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 
+import relationships
 import soil_metrics
 
 FONT_FAMILY = "Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
@@ -129,6 +130,7 @@ def ndvi_curves_figure(
                 y=group["mean_ndvi"],
                 mode="lines+markers",
                 name=slug,
+                meta={"crop": str(crop_map.get(slug, "Unknown"))},
                 line=dict(width=2, color=color_map[slug]),
                 marker=dict(
                     size=6.5,
@@ -165,6 +167,7 @@ def ndvi_curves_figure(
                 y=farm_curve["farm_mean_ndvi"],
                 mode="lines+markers",
                 name="Farm average",
+                meta={"crop": "All crops"},
                 line=dict(width=2.6, color="#111827", dash="dash"),
                 marker=dict(size=5, color="#111827", symbol="diamond"),
                 hovertemplate=(
@@ -239,43 +242,61 @@ def ndvi_curves_figure(
 
 
 def field_ranking_figure(fields: pd.DataFrame) -> go.Figure:
-    """Horizontal 2023 peak NDVI ranking colored by dominant crop."""
-    frame = fields.dropna(subset=["peak_ndvi"]).sort_values("peak_ndvi", ascending=True)
+    """Crop-relative peak NDVI deviation ranking colored by dominant crop."""
+    if fields.empty:
+        return go.Figure(layout=base_layout(height=440))
+    frame = fields.copy()
+    if "crop_peak_ndvi_dev" not in frame.columns:
+        frame["crop_peak_ndvi_dev"] = frame["peak_ndvi"] - frame.groupby(
+            frame["crop_name"].fillna("Unknown")
+        )["peak_ndvi"].transform("median")
+    frame = frame.dropna(subset=["crop_peak_ndvi_dev"]).sort_values(
+        "crop_peak_ndvi_dev", ascending=True
+    )
     traces: list[go.Bar] = []
     crops = list(dict.fromkeys(frame["crop_name"].fillna("Unknown").astype(str).tolist()))
     for crop in crops:
         group = frame.loc[frame["crop_name"].fillna("Unknown").astype(str) == crop]
+        custom = []
+        for _, row in group.iterrows():
+            custom.append(
+                [
+                    str(row.get("field_slug", "")),
+                    str(row.get("crop_name", crop)),
+                    float(row.get("peak_ndvi", float("nan"))),
+                    float(row.get("crop_peak_median", float("nan"))),
+                    float(row.get("crop_peak_rank", float("nan"))),
+                    str(row.get("observation_confidence", "n/a")),
+                ]
+            )
         traces.append(
             go.Bar(
-                x=group["peak_ndvi"],
+                x=group["crop_peak_ndvi_dev"],
                 y=group["field_slug"],
                 orientation="h",
                 name=str(crop),
+                meta={"crop": str(crop)},
                 marker=dict(color=_crop_color(crop), cornerradius=3),
-                text=[f"{value:.2f}" for value in group["peak_ndvi"]],
+                text=[f"{value:+.2f}" for value in group["crop_peak_ndvi_dev"]],
                 textposition="outside",
                 cliponaxis=False,
                 textfont=dict(size=10, color=INK),
-                customdata=np.column_stack(
-                    [
-                        group["field_slug"].astype(str),
-                        group["crop_name"].astype(str),
-                        group["area_acres"].astype(float),
-                        group["season_mean_ndvi"].astype(float),
-                    ]
-                ),
+                customdata=np.array(custom, dtype=object),
                 hovertemplate=(
                     "<b>%{customdata[0]}</b> · %{customdata[1]}<br>"
-                    "Peak NDVI %{x:.3f}<br>"
-                    "%{customdata[2]:.0f} acres · season mean NDVI %{customdata[3]:.3f}"
+                    "Crop-relative peak deviation %{x:+.3f} NDVI<br>"
+                    "Observed peak %{customdata[2]:.3f} vs crop median %{customdata[3]:.3f}<br>"
+                    "Within-crop rank %{customdata[4]:.0f} · confidence %{customdata[5]}"
                     "<extra></extra>"
                 ),
             )
         )
     fig = go.Figure(data=traces)
-    max_value = float(frame["peak_ndvi"].max()) if not frame.empty else 1.0
+    min_value = float(frame["crop_peak_ndvi_dev"].min())
+    max_value = float(frame["crop_peak_ndvi_dev"].max())
+    span = max(abs(min_value), abs(max_value), 0.05)
     fig.update_layout(
-        **base_layout(height=440, margin=dict(l=62, r=36, t=38, b=44), showlegend=True),
+        **base_layout(height=440, margin=dict(l=62, r=42, t=38, b=46), showlegend=True),
         barmode="overlay",
         legend=dict(
             orientation="h",
@@ -289,107 +310,366 @@ def field_ranking_figure(fields: pd.DataFrame) -> go.Figure:
     )
     apply_axes(
         fig,
-        x_title="Peak NDVI (2023 usable scenes)",
+        x_title="Peak NDVI deviation from same-crop median",
         y_title=None,
         x_grid=True,
         y_grid=False,
     )
-    fig.update_xaxes(range=[0, max_value * 1.18])
+    fig.add_vline(x=0.0, line_width=1, line_color="rgba(31,42,36,0.35)")
+    fig.update_xaxes(range=[-span * 1.32, span * 1.32])
     return fig
 
 
-def ndvi_soil_scatter_figure(fields: pd.DataFrame) -> go.Figure:
-    """NDVI vs Soil Health Score with bubble size scaled by acres."""
-    frame = fields.dropna(subset=["peak_ndvi", "soil_health_score"]).copy()
+def relationship_scatter_figure(
+    fields: pd.DataFrame,
+    x_key: str = "soil_health_score",
+    y_key: str = "crop_peak_ndvi_dev",
+    *,
+    crop: str | None = None,
+    matrix: dict[str, Any] | None = None,
+) -> go.Figure:
+    """Sample-size aware exploratory scatter with correlation/trend guardrails."""
+    x_labels = {key: label for key, label, _ in relationships.X_VARIABLES}
+    y_labels = {key: label for key, label, _ in relationships.Y_VARIABLES}
+    stat = (
+        (matrix or {}).get("pairs", {}).get(f"{x_key}__{y_key}")
+        if matrix
+        else None
+    )
+    if stat is None:
+        stat = relationships.describe_pair(fields, x_key, y_key, crop=None, include_points=True)
+    elif crop:
+        stat = (stat.get("by_crop") or {}).get(crop, stat)
+    if crop:
+        stat = dict(stat)
+        points = [p for p in (stat.get("points") or []) if str(p.get("crop")) == str(crop)]
+    else:
+        points = list(stat.get("points") or [])
+    if not points and not fields.empty and x_key in fields.columns and y_key in fields.columns:
+        work = fields.copy()
+        if crop:
+            work = work.loc[work["crop_name"].astype(str) == str(crop)]
+        work = work.dropna(subset=[x_key, y_key])
+        points = [
+            {
+                "field_slug": str(row["field_slug"]),
+                "crop": str(row.get("crop_name", "Unknown")),
+                "x": float(row[x_key]),
+                "y": float(row[y_key]),
+                "confidence": str(row.get("observation_confidence", "n/a")),
+            }
+            for _, row in work.iterrows()
+        ]
     traces: list[go.Scatter] = []
-    if not frame.empty:
-        max_acres = max(float(frame["area_acres"].max()), 1.0)
-        frame["bubble_size"] = 12.0 + 22.0 * (frame["area_acres"].fillna(max_acres / 2) / max_acres)
-        for index, crop in enumerate(
-            list(dict.fromkeys(frame["crop_name"].fillna("Unknown").astype(str).tolist()))
-        ):
-            group = frame.loc[frame["crop_name"].fillna("Unknown").astype(str) == crop]
-            if index == 0:
-                group = group
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for point in points:
+        label = str(point.get("crop", "Unknown")) if not crop else str(crop)
+        groups.setdefault(label, []).append(point)
+    for label, group in groups.items():
+        traces.append(
+            go.Scatter(
+                x=[item["x"] for item in group],
+                y=[item["y"] for item in group],
+                mode="markers",
+                name=label,
+                meta={"crop": label},
+                marker=dict(
+                    size=10,
+                    color=_crop_color(label),
+                    opacity=0.85,
+                    line=dict(width=1.4, color="#ffffff"),
+                ),
+                customdata=[
+                    [
+                        str(item.get("field_slug", "")),
+                        str(item.get("crop", "")),
+                        str(item.get("confidence", "n/a")),
+                    ]
+                    for item in group
+                ],
+                hovertemplate=(
+                    "<b>%{customdata[0]}</b> · %{customdata[1]}<br>"
+                    + f"{x_labels.get(x_key, x_key)}: %{{x:.3f}}<br>"
+                    + f"{y_labels.get(y_key, y_key)}: %{{y:.3f}}<br>"
+                    + "Observation confidence: %{customdata[2]}<extra></extra>"
+                ),
+            )
+        )
+
+    allow_trend = (
+        str(stat.get("method")) == "exploratory_correlation"
+        and stat.get("pearson_r") is not None
+        and not (crop and str(crop).strip().lower() == "corn")
+        and len(points) >= 2
+    )
+    if allow_trend:
+        xs = np.array([float(item["x"]) for item in points])
+        ys = np.array([float(item["y"]) for item in points])
+        slope, intercept = np.polyfit(xs, ys, 1)
+        x_line = np.array([xs.min(), xs.max()])
+        traces.append(
+            go.Scatter(
+                x=x_line,
+                y=intercept + slope * x_line,
+                mode="lines",
+                name="OLS trend (exploratory)",
+                meta={"crop": "All crops"},
+                line=dict(color="#314438", width=1.8, dash="dash"),
+                hoverinfo="skip",
+            )
+        )
+    else:
+        descriptive = stat.get("descriptive") or {}
+        x_median = descriptive.get("x_median")
+        y_median = descriptive.get("y_median")
+        if x_median is not None:
             traces.append(
                 go.Scatter(
-                    x=group["soil_health_score"],
-                    y=group["peak_ndvi"],
-                    mode="markers+text",
-                    name=str(crop),
-                    text=group["field_slug"].astype(str),
-                    textposition="top center",
-                    textfont=dict(size=10, color=INK),
-                    cliponaxis=False,
-                    marker=dict(
-                        size=group["bubble_size"],
-                        color=_crop_color(crop),
-                        opacity=0.82,
-                        line=dict(width=1.5, color="#ffffff"),
-                    ),
-                    customdata=np.column_stack(
-                        [
-                            group["field_slug"].astype(str),
-                            group["crop_name"].astype(str),
-                            group["area_acres"].astype(float),
-                            group["soil_health_score"].astype(float),
-                            group["peak_ndvi"].astype(float),
-                        ]
-                    ),
-                    hovertemplate=(
-                        "<b>%{customdata[0]}</b> · %{customdata[1]}<br>"
-                        "%{customdata[2]:.0f} acres<br>"
-                        "Soil Health Score %{customdata[3]:.1f} / 100<br>"
-                        "Peak NDVI %{customdata[4]:.3f}<extra></extra>"
-                    ),
+                    x=[x_median, x_median],
+                    y=[float(points[0]["y"]), float(points[-1]["y"])] if points else [0, 1],
+                    mode="lines",
+                    name="Median crosshair",
+                    meta={"crop": "All crops"},
+                    line=dict(color="rgba(49,68,56,0.35)", width=1, dash="dot"),
+                    hoverinfo="skip",
+                    showlegend=False,
                 )
             )
-    average_trace = go.Scatter(
-        x=[float(frame["soil_health_score"].mean()) if not frame.empty else np.nan],
-        y=[float(frame["peak_ndvi"].mean()) if not frame.empty else np.nan],
-        mode="markers",
-        name="Farm average",
-        marker=dict(symbol="x", size=11, color="#111827", line=dict(width=1.5)),
-        hoverinfo="skip",
-        showlegend=False,
-    )
-    traces.append(average_trace)
+        if y_median is not None:
+            traces.append(
+                go.Scatter(
+                    x=[float(points[0]["x"]), float(points[-1]["x"])] if points else [0, 1],
+                    y=[y_median, y_median],
+                    mode="lines",
+                    name="Median crosshair",
+                    meta={"crop": "All crops"},
+                    line=dict(color="rgba(49,68,56,0.35)", width=1, dash="dot"),
+                    hoverinfo="skip",
+                    showlegend=False,
+                )
+            )
+
     fig = go.Figure(data=traces)
-    correlation_text = ""
-    if len(frame) >= 3:
-        corr = frame["soil_health_score"].corr(frame["peak_ndvi"])
-        if pd.notna(corr):
-            correlation_text = f"Pearson r = {corr:+.2f} (n = {len(frame)})"
+    if allow_trend:
+        annotation = (
+            f"Exploratory n={stat.get('n')} · Pearson r = {stat.get('pearson_r'):+.2f}"
+        )
+    else:
+        annotation = (
+            f"Descriptive only · n={stat.get('n', len(points))} · "
+            f"{str(stat.get('method', 'descriptive_summary')).replace('_', ' ')}"
+        )
     fig.update_layout(
-        **base_layout(height=420, margin=dict(l=56, r=26, t=44, b=48), showlegend=True),
+        **base_layout(height=440, margin=dict(l=56, r=26, t=58, b=52), showlegend=True),
         legend=dict(
             orientation="h",
             x=0.0,
-            y=1.10,
+            y=1.12,
             xanchor="left",
             yanchor="bottom",
             font=dict(size=10, color=MUTED),
             title=None,
         ),
+        annotations=[
+            dict(
+                text=annotation,
+                x=0.0,
+                y=1.21,
+                xref="paper",
+                yref="paper",
+                showarrow=False,
+                xanchor="left",
+                font=dict(size=10.5, color=MUTED),
+            )
+        ],
     )
     apply_axes(
         fig,
-        x_title="Soil Health Score (0–100)",
-        y_title="Peak NDVI (2023)",
+        x_title=x_labels.get(x_key, x_key),
+        y_title=y_labels.get(y_key, y_key),
         x_grid=True,
         y_grid=True,
     )
-    if correlation_text:
-        fig.add_annotation(
-            text=correlation_text,
-            x=1.0,
-            y=1.14,
-            xref="paper",
-            yref="paper",
-            showarrow=False,
-            xanchor="right",
-            font=dict(size=10, color=MUTED),
+    return fig
+
+
+def ndvi_soil_scatter_figure(fields: pd.DataFrame) -> go.Figure:
+    """Backward-compatible default: Soil Health Score vs crop-relative peak NDVI."""
+    return relationship_scatter_figure(
+        fields, "soil_health_score", "crop_peak_ndvi_dev"
+    )
+
+
+def spatial_variability_figure(fields: pd.DataFrame) -> go.Figure:
+    """Per-field P10–P90 canopy range with median marker, colored by crop."""
+    if fields.empty or "spatial_p10_ndvi" not in fields.columns:
+        return go.Figure(layout=base_layout(height=420))
+    frame = fields.dropna(subset=["spatial_p10_ndvi", "spatial_p90_ndvi"]).copy()
+    frame = frame.sort_values("within_field_iqr_ndvi", ascending=True) if "within_field_iqr_ndvi" in frame.columns else frame
+    traces: list[go.Scatter] = []
+    for _, row in frame.iterrows():
+        crop = str(row.get("crop_name", "Unknown"))
+        median_value = row.get("spatial_peak_window_median_ndvi")
+        if pd.isna(median_value):
+            median_value = (float(row["spatial_p10_ndvi"]) + float(row["spatial_p90_ndvi"])) / 2.0
+        traces.append(
+            go.Scatter(
+                x=[row["spatial_p10_ndvi"], float(median_value), row["spatial_p90_ndvi"]],
+                y=[str(row["field_slug"])] * 3,
+                mode="lines+markers",
+                name=str(row["field_slug"]),
+                meta={"crop": crop},
+                showlegend=False,
+                line=dict(color=_crop_color(crop), width=2.2),
+                marker=dict(
+                    size=[7, 10, 7],
+                    color=["#ffffff", _crop_color(crop), "#ffffff"],
+                    line=dict(width=1.4, color=_crop_color(crop)),
+                ),
+                customdata=[
+                    [str(row["field_slug"]), crop, "P10", float(row.get("within_field_iqr_ndvi", float("nan"))), float(row.get("persistent_low_pct", float("nan"))), str(row.get("observation_confidence", "n/a"))],
+                    [str(row["field_slug"]), crop, "Median", float(row.get("within_field_iqr_ndvi", float("nan"))), float(row.get("persistent_low_pct", float("nan"))), str(row.get("observation_confidence", "n/a"))],
+                    [str(row["field_slug"]), crop, "P90", float(row.get("within_field_iqr_ndvi", float("nan"))), float(row.get("persistent_low_pct", float("nan"))), str(row.get("observation_confidence", "n/a"))],
+                ],
+                hovertemplate=(
+                    "<b>%{customdata[0]}</b> · %{customdata[1]} · %{customdata[2]}<br>"
+                    "NDVI %{x:.3f}<br>Within-field IQR %{customdata[3]:.3f} · "
+                    "persistent low %{customdata[4]:.1f}%<br>Confidence %{customdata[5]}<extra></extra>"
+                ),
+            )
         )
+    if not traces:
+        fig = go.Figure()
+        fig.add_annotation(text="No aligned spatial observations available", x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False)
+        fig.update_layout(**base_layout(height=420))
+        return fig
+    fig = go.Figure(data=traces)
+    fig.update_layout(
+        **base_layout(height=max(380, 32 * len(frame) + 120), margin=dict(l=64, r=28, t=40, b=50)),
+    )
+    apply_axes(
+        fig,
+        x_title="Within-field canopy NDVI (P10 – median – P90)",
+        y_title=None,
+        x_grid=True,
+        y_grid=False,
+    )
+    fig.update_yaxes(type="category")
+    return fig
+
+
+def spatial_low_area_figure(fields: pd.DataFrame) -> go.Figure:
+    """Chronic persistent vs stress-induced low-canopy area per field."""
+    if fields.empty or "persistent_low_pct" not in fields.columns:
+        return go.Figure(layout=base_layout(height=420))
+    frame = fields.dropna(subset=["persistent_low_pct", "stress_induced_low_pct"]).copy()
+    traces: list[go.Scatter] = []
+    for _, row in frame.iterrows():
+        crop = str(row.get("crop_name", "Unknown"))
+        traces.append(
+            go.Scatter(
+                x=[float(row["persistent_low_pct"])],
+                y=[float(row["stress_induced_low_pct"])],
+                mode="markers+text",
+                text=[str(row["field_slug"])],
+                textposition="top center",
+                textfont=dict(size=9.5, color=INK),
+                cliponaxis=False,
+                name=str(row["field_slug"]),
+                meta={"crop": crop},
+                showlegend=False,
+                marker=dict(
+                    size=12,
+                    color=_crop_color(crop),
+                    opacity=0.88,
+                    line=dict(width=1.4, color="#ffffff"),
+                ),
+                customdata=[
+                    [
+                        str(row["field_slug"]),
+                        crop,
+                        float(row.get("within_field_iqr_ndvi", float("nan"))),
+                        str(row.get("spatial_persistence_confidence", "Unavailable")),
+                    ]
+                ],
+                hovertemplate=(
+                    "<b>%{customdata[0]}</b> · %{customdata[1]}<br>"
+                    "Chronic / persistent low area %{x:.1f}%<br>"
+                    "Stress-induced low area %{y:.1f}%<br>"
+                    "Within-field IQR %{customdata[2]:.3f} · persistence confidence %{customdata[3]}"
+                    "<extra></extra>"
+                ),
+            )
+        )
+    fig = go.Figure(data=traces)
+    if not traces:
+        fig.add_annotation(text="No spatial persistence observations available", x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False)
+    fig.update_layout(
+        **base_layout(height=420, margin=dict(l=58, r=26, t=40, b=52)),
+    )
+    apply_axes(
+        fig,
+        x_title="Chronic / persistent low-canopy area (% of field)",
+        y_title="Stress-induced low area after peak (%)",
+        x_grid=True,
+        y_grid=True,
+    )
+    return fig
+
+
+def soil_gap_figure(fields: pd.DataFrame) -> go.Figure:
+    """Largest soil-score limitation in weighted score points per field."""
+    if fields.empty or "largest_score_gap_points" not in fields.columns:
+        return go.Figure(layout=base_layout(height=420))
+    frame = fields.dropna(subset=["largest_score_gap_points"]).sort_values(
+        "largest_score_gap_points", ascending=True
+    )
+    traces: list[go.Bar] = []
+    for _, row in frame.iterrows():
+        crop = str(row.get("crop_name", "Unknown"))
+        traces.append(
+            go.Bar(
+                x=[float(row["largest_score_gap_points"])],
+                y=[str(row["field_slug"])],
+                orientation="h",
+                name=str(row["field_slug"]),
+                meta={"crop": crop},
+                showlegend=False,
+                marker=dict(color=_crop_color(crop), cornerradius=3),
+                text=[f"{float(row['largest_score_gap_points']):.1f}"],
+                textposition="outside",
+                cliponaxis=False,
+                textfont=dict(size=10, color=INK),
+                customdata=[
+                    [
+                        str(row.get("largest_score_limitation", "")),
+                        float(row.get("limiting_component_score", float("nan"))),
+                        float(row.get("total_weighted_gap_points", float("nan"))),
+                        str(row.get("second_score_limitation", "")),
+                        crop,
+                    ]
+                ],
+                hovertemplate=(
+                    "<b>%{y}</b> · %{customdata[4]}<br>"
+                    "Largest soil score limitation: %{customdata[0]}<br>"
+                    "Weighted gap %{x:.1f} points · component score %{customdata[1]:.0f}/100<br>"
+                    "Total weighted gap %{customdata[2]:.1f} points · second: %{customdata[3]}"
+                    "<extra></extra>"
+                ),
+            )
+        )
+    fig = go.Figure(data=traces)
+    fig.update_layout(
+        **base_layout(height=max(380, 32 * len(frame) + 110), margin=dict(l=64, r=34, t=42, b=50)),
+    )
+    apply_axes(
+        fig,
+        x_title="Largest component score gap (weighted points below full score)",
+        y_title=None,
+        x_grid=True,
+        y_grid=False,
+    )
+    fig.update_yaxes(type="category")
     return fig
 
 
@@ -544,12 +824,13 @@ def weather_trends_figure(
                     frame["precip_anomaly_mm"].astype(float),
                     frame["precip_anomaly_pct"].astype(float),
                     frame["fields_reporting"].astype(int),
+                    frame.get("precip_anomaly_pct_excl_target", pd.Series(np.nan, index=frame.index)).astype(float),
                 ]
             ),
             hovertemplate=(
                 "<b>%{x}</b> season precipitation<br>"
-                "%{y:,.0f} mm (%{customdata[0]:+.0f} mm / %{customdata[1]:+.1f}% vs baseline)<br>"
-                "%{customdata[2]} fields reporting<extra></extra>"
+                "%{y:,.0f} mm (%{customdata[0]:+.0f} mm / %{customdata[1]:+.1f}% vs 5-yr baseline)<br>"
+                "%{customdata[3]:+.1f}% vs reference excluding target year · %{customdata[2]} fields reporting<extra></extra>"
             ),
         )
     )
@@ -576,11 +857,13 @@ def weather_trends_figure(
                     frame["gdd_anomaly_pct"].astype(float),
                     frame["heat_days"].astype(float),
                     frame["extreme_heat_days"].astype(float),
+                    frame.get("gdd_anomaly_pct_excl_target", pd.Series(np.nan, index=frame.index)).astype(float),
                 ]
             ),
             hovertemplate=(
                 "<b>%{x}</b> growing degree days<br>"
-                "%{y:,.0f} GDD (%{customdata[0]:+.0f} / %{customdata[1]:+.1f}% vs baseline)<br>"
+                "%{y:,.0f} GDD (%{customdata[0]:+.0f} / %{customdata[1]:+.1f}% vs 5-yr baseline; "
+                "%{customdata[4]:+.1f}% excluding target year)<br>"
                 "Heat days ≥30 °C: %{customdata[2]:.1f}; extreme ≥35 °C: %{customdata[3]:.1f}"
                 "<extra></extra>"
             ),
@@ -633,6 +916,57 @@ def weather_trends_figure(
             xanchor="right",
             yanchor="bottom",
             font=dict(size=9.5, color=TARGET_AMBER),
+        )
+    reference = (
+        baseline.get("reference_excluding_target", {})
+        if isinstance(baseline, dict)
+        else {}
+    )
+    ref_precip = reference.get("precip_mm_mean") if isinstance(reference, dict) else None
+    if isinstance(ref_precip, (int, float)) and np.isfinite(ref_precip):
+        fig.add_shape(
+            type="line",
+            xref="paper",
+            x0=0.0,
+            x1=1.0,
+            yref="y",
+            y0=ref_precip,
+            y1=ref_precip,
+            line=dict(color="#173d2b", width=1.2, dash="dash"),
+        )
+        fig.add_annotation(
+            x=0.32,
+            y=ref_precip,
+            xref="paper",
+            yref="y",
+            text=f"Excl. target year {ref_precip:,.0f} mm",
+            showarrow=False,
+            xanchor="left",
+            yanchor="bottom",
+            font=dict(size=9.5, color="#173d2b"),
+        )
+    ref_gdd = reference.get("gdd_mean") if isinstance(reference, dict) else None
+    if isinstance(ref_gdd, (int, float)) and np.isfinite(ref_gdd):
+        fig.add_shape(
+            type="line",
+            xref="paper",
+            x0=0.0,
+            x1=1.0,
+            yref="y2",
+            y0=ref_gdd,
+            y1=ref_gdd,
+            line=dict(color="#8f5c16", width=1.2, dash="dash"),
+        )
+        fig.add_annotation(
+            x=0.68,
+            y=ref_gdd,
+            xref="paper",
+            yref="y2",
+            text=f"Excl. target year {ref_gdd:,.0f} GDD",
+            showarrow=False,
+            xanchor="left",
+            yanchor="bottom",
+            font=dict(size=9.5, color="#8f5c16"),
         )
     fig.update_layout(
         **base_layout(height=420, margin=dict(l=60, r=58, t=66, b=46), showlegend=True),
@@ -714,6 +1048,19 @@ def precip_cumulative_figure(
             ),
         )
     )
+    if "baseline_excl_target_mean_cumulative_mm" in cumulative.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=cumulative["date"],
+                y=cumulative["baseline_excl_target_mean_cumulative_mm"],
+                mode="lines",
+                line=dict(color="#173d2b", width=1.8, dash="dashdot"),
+                name=f"Reference excluding {year}",
+                hovertemplate=(
+                    f"Reference excluding {year} · %{{x|%b %d}}<br>%{{y:,.0f}} mm<extra></extra>"
+                ),
+            )
+        )
     fig.add_trace(
         go.Scatter(
             x=cumulative["date"],

@@ -287,7 +287,7 @@ The umbrella entrypoint is [`SKILL.md`](SKILL.md). From there, the skill routes 
 The [Dashboards](dashboards/INDEX.md) area builds interactive, presentation-ready views:
 
 - **Field-Year Dashboard** ([README](dashboards/field-year-dashboard/README.md)): one field-year on a shared daily axis with Sentinel NDVI, precipitation, temperature extremes, and cumulative GDD.
-- **Row Crop Intelligence Dashboard** ([README](dashboards/row-crop-intelligence-dashboard/README.md), [GUIDE](dashboards/row-crop-intelligence-dashboard/GUIDE.md)): all fields across every discovered farm under a grower, with a full-bleed field map, 2023 NDVI curves/ranking, 2021–2025 weather baseline, transparent Soil Health Score, crop history, variable-importance synthesis, and priority actions.
+- **Row Crop Intelligence Dashboard** ([README](dashboards/row-crop-intelligence-dashboard/README.md), [GUIDE](dashboards/row-crop-intelligence-dashboard/GUIDE.md)): all fields across every discovered farm under a grower, with an executive brief, H1–H4 hypothesis tests, a five-section investigation (field map + crop-relative scorecard, canopy/variability with spatial explorer, field-linked weather timeline, soil limitations + guardrailed relationships, and four-category investigation priorities), a 2021–2025 weather baseline, and a transparent Soil Health Score.
 
 Run the Row Crop Intelligence dashboard from the repository root with the runtime configured (`plotly>=5.18` is installed into the runtime venv by the installer):
 

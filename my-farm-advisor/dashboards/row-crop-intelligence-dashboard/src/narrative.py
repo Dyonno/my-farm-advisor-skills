@@ -1,8 +1,8 @@
-"""Deterministic interpretation and field-level decision support text.
+"""Deterministic interpretation, field investigations and executive summary.
 
-Narrative copy is generated from computed field metrics, weather anomalies, and
-soil components so the dashboard story stays in sync with the tables whenever
-the data are regenerated.
+Copy is generated from computed canopy, weather, spatial and soil metrics so
+that findings, confidence language and next checks stay aligned with the
+tables whenever the dashboard is regenerated for another grower.
 """
 
 from __future__ import annotations
@@ -11,6 +11,8 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+
+import soil_metrics
 
 
 def _number(value: Any, digits: int = 0) -> str:
@@ -34,122 +36,35 @@ def _signed(value: Any, digits: int = 0, unit: str = "") -> str:
     return f"{sign}{abs(number):,.{digits}f}{unit}"
 
 
-def _field_label(field_slug: str) -> str:
-    return str(field_slug).replace("-", "-").upper().replace("IA-", "IA-")
-
-
 def _field_phrase(row: pd.Series) -> str:
-    return f"{row['field_slug']} ({row.get('crop_name', 'crop n/a')}, {_number(row.get('peak_ndvi'), 2)} peak NDVI)"
+    return (
+        f"{row['field_slug']} ({row.get('crop_name', 'crop n/a')}, "
+        f"{_number(row.get('peak_ndvi'), 2)} peak NDVI)"
+    )
 
 
-VARIABLE_CANDIDATES: tuple[tuple[str, str], ...] = (
-    ("soil_health_score", "Soil Health Score"),
-    ("total_aws_inches", "Available water capacity"),
-    ("avg_om_pct", "Organic matter"),
-    ("avg_ph", "Soil pH"),
-    ("season_precip_mm", "Season precipitation"),
-    ("season_gdd", "Growing degree days"),
-    ("slope_percent_p50", "Median slope"),
-)
-
-
-def _pearson_with_peak(fields: pd.DataFrame, column: str) -> tuple[float, int]:
-    if column not in fields.columns or "peak_ndvi" not in fields.columns:
-        return np.nan, 0
-    pair = fields[[column, "peak_ndvi"]].copy()
-    pair[column] = pd.to_numeric(pair[column], errors="coerce")
-    pair["peak_ndvi"] = pd.to_numeric(pair["peak_ndvi"], errors="coerce")
-    pair = pair.dropna()
-    if len(pair) < 3 or pair[column].nunique() < 2 or pair["peak_ndvi"].nunique() < 2:
-        return np.nan, int(len(pair))
-    corr = pair[column].corr(pair["peak_ndvi"])
-    return (float(corr) if pd.notna(corr) else np.nan), int(len(pair))
-
-
-def build_variable_importance(
-    fields: pd.DataFrame,
-    target_row: dict[str, Any],
-    baseline: dict[str, Any],
-    year: int,
-) -> dict[str, Any]:
-    """Summarize the leading screening variables for the target year."""
-    associations: list[dict[str, Any]] = []
-    for column, label in VARIABLE_CANDIDATES:
-        r, n = _pearson_with_peak(fields, column)
-        if np.isfinite(r):
-            associations.append(
-                {
-                    "variable": label,
-                    "column": column,
-                    "pearson_r": round(r, 3),
-                    "n_fields": n,
-                    "direction": "positive" if r >= 0 else "negative",
-                }
-            )
-    associations.sort(key=lambda item: abs(item["pearson_r"]), reverse=True)
-
-    limiting_series = fields["limiting_component"].fillna("Unknown")
-    counts = limiting_series.value_counts()
-    top_limiter = str(counts.index[0]) if not counts.empty else "n/a"
-    limiter_count = int(counts.iloc[0]) if not counts.empty else 0
-
-    leading: list[dict[str, Any]] = []
-    for item in associations[:3]:
-        leading.append(
-            {
-                **item,
-                "evidence": (
-                    f"r = {item['pearson_r']:+.2f} with {year} peak NDVI "
-                    f"across {item['n_fields']} fields"
-                ),
-            }
-        )
-    if top_limiter != "n/a":
-        leading.append(
-            {
-                "variable": top_limiter,
-                "column": "limiting_component",
-                "pearson_r": None,
-                "n_fields": len(fields),
-                "evidence": (
-                    f"most frequent limiting soil component "
-                    f"({limiter_count} of {len(fields)} fields)"
-                ),
-            }
-        )
-
-    return {
-        "associations_with_peak_ndvi": associations,
-        "most_common_limiting_component": {
-            "component": top_limiter,
-            "fields": limiter_count,
-            "field_count": len(fields),
-        },
-        "weather_signal": {
-            "precip_mm": target_row.get("precip_mm"),
-            "precip_anomaly_pct": target_row.get("precip_anomaly_pct"),
-            "gdd": target_row.get("gdd"),
-            "gdd_anomaly": target_row.get("gdd_anomaly"),
-            "extreme_heat_days": target_row.get("extreme_heat_days"),
-            "baseline_extreme_heat_days_mean": baseline.get("extreme_heat_days_mean"),
-        },
-        "leading_variables": leading,
-        "caveat": (
-            "Across-field correlations and limiter counts are screening "
-            "associations, not causal proof or yield estimates."
-        ),
-    }
+def _pct(value: Any, digits: int = 1) -> str:
+    return f"{_number(value, digits)}%"
 
 
 def build_field_actions(fields: pd.DataFrame) -> pd.DataFrame:
-    """Attach NDVI/soil ranks, priority tier, and concise recommended action."""
+    """Attach ranks, evidence flags, priority tier, and field-specific next checks."""
     if fields.empty:
         return fields.copy()
     output = fields.copy()
-    output["ndvi_rank"] = output["peak_ndvi"].rank(ascending=False, method="min")
-    output["soil_rank"] = output["soil_health_score"].rank(ascending=False, method="min")
+    if "ndvi_rank" not in output.columns or output["ndvi_rank"].isna().all():
+        output["ndvi_rank"] = output["peak_ndvi"].rank(ascending=False, method="min")
     output["ndvi_rank"] = output["ndvi_rank"].fillna(len(output) + 1).astype(int)
+    if "soil_rank" not in output.columns or output["soil_rank"].isna().all():
+        output["soil_rank"] = output["soil_health_score"].rank(ascending=False, method="min")
     output["soil_rank"] = output["soil_rank"].fillna(len(output) + 1).astype(int)
+    if "crop_peak_rank" not in output.columns:
+        output["crop_peak_rank"] = output.groupby(output["crop_name"].fillna("Unknown"))[
+            "peak_ndvi"
+        ].rank(ascending=False, method="min")
+    if "crop_peak_ndvi_dev" not in output.columns:
+        crop_med = output.groupby(output["crop_name"].fillna("Unknown"))["peak_ndvi"].transform("median")
+        output["crop_peak_ndvi_dev"] = output["peak_ndvi"] - crop_med
 
     farm_peak = float(output["peak_ndvi"].mean()) if output["peak_ndvi"].notna().any() else np.nan
     farm_soil = (
@@ -157,96 +72,174 @@ def build_field_actions(fields: pd.DataFrame) -> pd.DataFrame:
         if output["soil_health_score"].notna().any()
         else np.nan
     )
-    n_fields = len(output)
-    bottom_ndvi_cut = n_fields - max(1, round(n_fields * 0.3))
-    bottom_soil_cut = n_fields - max(1, round(n_fields * 0.3))
+    output["vs_farm_peak_ndvi"] = output["peak_ndvi"] - farm_peak if pd.notna(farm_peak) else np.nan
+    output["vs_farm_soil_score"] = output["soil_health_score"] - farm_soil if pd.notna(farm_soil) else np.nan
+
+    # Persistence thresholds are crop-relative and are only used when the field
+    # has aligned spatial observations.
+    if "persistent_low_pct" in output.columns:
+        persistent_series = pd.to_numeric(output["persistent_low_pct"], errors="coerce")
+    else:
+        persistent_series = pd.Series(np.nan, index=output.index, dtype=float)
+    persistent_threshold = (
+        max(8.0, float(persistent_series.quantile(0.75)))
+        if persistent_series.notna().any()
+        else 10.0
+    )
+
+    # Crop-relative post-peak decline benchmark: only unusually fast decline
+    # (at least 0.02 NDVI/30 d beyond the same-crop median) is a trigger.
+    output["_decline_num"] = pd.to_numeric(
+        output.get("post_peak_decline_per_30d", np.nan), errors="coerce"
+    )
+    crop_decline_median = output.groupby(output["crop_name"].fillna("Unknown"))[
+        "_decline_num"
+    ].transform("median")
+    output["crop_decline_median_per_30d"] = crop_decline_median
 
     priorities: list[str] = []
     summaries: list[str] = []
     detailed: list[str] = []
     rationales: list[str] = []
-    for _, row in output.iterrows():
-        ndvi_rank = int(row["ndvi_rank"])
-        soil_rank = int(row["soil_rank"])
-        low_ndvi = ndvi_rank > bottom_ndvi_cut
-        low_soil = soil_rank > bottom_soil_cut
-        weak_awc = pd.notna(row.get("awc_score")) and float(row["awc_score"]) < 55.0
-        weak_om = pd.notna(row.get("organic_matter_score")) and float(row["organic_matter_score"]) < 70.0
-        erosion_label = str(row.get("erosion_risk", "")).strip().lower()
-        slope_value = row.get("slope_percent_p50")
-        steeper = (
-            pd.notna(slope_value) and float(slope_value) > 2.15
-        ) or erosion_label in {"severe", "high"}
+    production_flags: list[bool] = []
+    verification_flags: list[bool] = []
+    potential_constraints: list[str] = []
+    constraint_evidence: list[str] = []
 
-        if low_ndvi or low_soil or weak_awc or weak_om:
-            priority = (
-                "High"
-                if (low_ndvi and low_soil)
-                or ndvi_rank >= n_fields - 1
-                or soil_rank >= n_fields - 1
-                else "Medium"
-            )
+    for _, row in output.iterrows():
+        crop = str(row.get("crop_name", "Unknown"))
+        dev = pd.to_numeric(row.get("crop_peak_ndvi_dev"), errors="coerce")
+        confidence = str(row.get("observation_confidence", "n/a"))
+        usable = pd.to_numeric(row.get("ndvi_usable_scene_count"), errors="coerce")
+        low_conf = confidence.lower() == "low" or (np.isfinite(usable) and usable < 5)
+        decline = pd.to_numeric(row.get("post_peak_decline_per_30d"), errors="coerce")
+        persistence = pd.to_numeric(row.get("canopy_persistence_days"), errors="coerce")
+        persistent_low = pd.to_numeric(row.get("persistent_low_pct"), errors="coerce")
+        soil_gap = pd.to_numeric(row.get("largest_score_gap_points"), errors="coerce")
+        soil_label = str(row.get("largest_score_limitation", "") or "")
+
+        weak_relative = bool(np.isfinite(dev) and dev <= -0.025)
+        strong_relative = bool(np.isfinite(dev) and dev >= 0.025)
+        decline_median = pd.to_numeric(row.get("crop_decline_median_per_30d"), errors="coerce")
+        high_decline = bool(
+            np.isfinite(decline)
+            and np.isfinite(decline_median)
+            and decline >= float(decline_median) + 0.02
+        )
+        high_persistent = bool(np.isfinite(persistent_low) and persistent_low >= persistent_threshold)
+        short_persistence = bool(np.isfinite(persistence) and persistence <= 25)
+        soil_gap_note = bool(np.isfinite(soil_gap) and soil_gap >= 6.0 and soil_label)
+
+        verification = bool(low_conf)
+        production = bool((weak_relative or high_decline or high_persistent) and not low_conf)
+        if low_conf and weak_relative:
+            # Ambiguous low-canopy field: verify observation timing before framing
+            # it as a production problem.
+            production = False
+
+        constraints: list[str] = []
+        constraint_bits: list[str] = []
+        if production and soil_gap_note:
+            for spec in soil_metrics.COMPONENT_SPECS:
+                gap_col = f"{spec['key']}_gap_points"
+                score_col = spec["score_column"]
+                score = pd.to_numeric(row.get(score_col), errors="coerce")
+                gap = pd.to_numeric(row.get(gap_col), errors="coerce")
+                if not np.isfinite(score) or not np.isfinite(gap):
+                    continue
+                low_component = float(score) < 70.0
+                if low_component and float(gap) >= 5.0:
+                    constraints.append(spec["label"])
+                    raw = row.get(spec["raw_column"], "n/a")
+                    constraint_bits.append(
+                        f"{spec['label']} component score {_number(score, 0)}/100 "
+                        f"(gap {_number(gap, 1)} pts; raw {raw})"
+                    )
+        potential_constraints.append("; ".join(constraints))
+        constraint_evidence.append("; ".join(constraint_bits))
+
+        if verification and weak_relative:
+            priority = "High" if (np.isfinite(usable) and usable <= 4) else "Medium"
+        elif production and (weak_relative or high_decline or high_persistent):
+            priority = "High" if (np.isfinite(dev) and dev <= -0.05) or high_persistent else "Medium"
+        elif production or soil_gap_note:
+            priority = "Medium"
+        elif strong_relative and not low_conf:
+            priority = "Maintain"
         else:
             priority = "Maintain"
 
+        short: list[str] = []
         actions: list[str] = []
-        short_actions: list[str] = []
         reasons: list[str] = []
-        if priority == "Maintain":
-            short_actions.append("Maintain & benchmark")
+        if verification:
+            short.append(f"Verify imagery timing; compare {crop} peers")
             actions.append(
-                "Maintain current practices and use this field as a reference for "
-                "comparing seed, fertility, and tillage decisions across the farm."
+                f"Verify Sentinel scene timing and cloud masking ({_number(usable, 0)} usable "
+                f"scene(s), {confidence.lower()} confidence) and compare {row['field_slug']} with "
+                f"the other {crop.lower()} fields before treating the observed peak "
+                f"({_number(row.get('peak_ndvi'), 2)}) as a production problem."
             )
-            reasons.append("top-half NDVI and soil score")
-        else:
-            if low_ndvi:
-                short_actions.append("Scout canopy and stress")
-                actions.append(
-                    "Scout canopy vigor, stand uniformity, and moisture stress in the "
-                    f"lower-performing zones (peak NDVI {_number(row['peak_ndvi'], 2)}, "
-                    f"rank {ndvi_rank} of {n_fields}); ground-truth before making a "
-                    "yield or input decision."
-                )
-                reasons.append(f"NDVI rank {ndvi_rank}/{n_fields}")
-            if low_soil:
-                short_actions.append("Build soil function")
-                actions.append(
-                    "Prioritize soil-building practices such as cover crops, reduced "
-                    "tillage, and residue retention to improve organic matter, "
-                    "aggregation, and water-holding capacity over time."
-                )
-                reasons.append(f"Soil score rank {soil_rank}/{n_fields}")
-            if weak_awc:
-                short_actions.append("Watch drought stress")
-                actions.append(
-                    "Available water capacity is low; monitor drought stress and "
-                    "prioritize water-supply planning during dry stretches."
-                )
-                reasons.append("low AWC")
-            if weak_om:
-                short_actions.append("Protect organic matter")
-                actions.append(
-                    "Organic matter is on the lower end for this farm; protect residue "
-                    "and consider cover-crop or manure opportunities."
-                )
-                reasons.append("low organic matter")
-            if steeper:
-                short_actions.append("Conserve erosion-prone ground")
-                actions.append(
-                    "Use conservation tillage or contour/buffer practices on steeper or "
-                    "erosion-prone ground."
-                )
-                reasons.append("slope/erosion risk")
+            reasons.append(f"data confidence {confidence.lower()} with {_number(usable, 0)} scenes")
+        if production:
+            short.append("Investigate weak crop-relative canopy")
+            action = (
+                f"Investigate why observed peak NDVI is {_signed(dev, 2)} relative to the "
+                f"{crop.lower()} median ({_number(row.get('crop_peak_median'), 2)}); "
+            )
+            if np.isfinite(decline):
+                action += f"post-peak change is {_number(decline, 2)} NDVI / 30 days. "
+            else:
+                action += "post-peak decline is unavailable from the scene cadence. "
+            action += "Scout canopy uniformity, stand establishment and stress timing in the field."
+            actions.append(action)
+            reasons.append(
+                f"crop-relative peak deviation {_signed(dev, 2)}"
+                + (f", persistent low area {_pct(persistent_low)}" if np.isfinite(persistent_low) else "")
+            )
+        if soil_gap_note:
+            short.append(f"Review score gap: {soil_label}")
+            actions.append(
+                f"Review the Soil Health Score limitation ({soil_label}; "
+                f"{_number(soil_gap, 1)} weighted points) as a score-accounting result and confirm "
+                "the underlying property with a soil test or field check before treating it as a yield constraint."
+            )
+            reasons.append(
+                f"largest score gap {_number(soil_gap, 1)} pts from {soil_label}"
+            )
+        if constraints:
+            short.append("Test potential production constraint")
+            actions.append(
+                "Test whether the low component(s) actually limit production here "
+                f"({'; '.join(constraint_bits)}); the coincident weak canopy, decline or persistent low area "
+                "makes this a candidate constraint, not a proven one."
+            )
+            reasons.append("soil signal coincides with canopy/spatial evidence")
+        if strong_relative and not low_conf and not short:
+            short.append("Benchmark positive deviance")
+            actions.append(
+                f"Use {row['field_slug']} as a positive-deviation comparison field: it sits "
+                f"{_signed(dev, 2)} NDVI above its crop median despite a Soil Health Score of "
+                f"{_number(row.get('soil_health_score'), 1)}; review management and crop history as context."
+            )
+            reasons.append(
+                f"above crop median by {_signed(dev, 2)} with {confidence.lower()} confidence"
+            )
+        if not short:
+            short.append("Maintain & monitor")
+            actions.append(
+                "Maintain current practices and monitor subsequent imagery; no strong crop-relative "
+                "or data-confidence trigger is present in this run."
+            )
+            reasons.append("no material crop-relative or confidence trigger")
 
-        if priority == "High" and len(short_actions) == 0:
-            short_actions.append("Priority review")
-        # De-duplicate while keeping order.
-        short_actions = list(dict.fromkeys(short_actions))
+        short = list(dict.fromkeys(short))
         actions = list(dict.fromkeys(actions))
         reasons = list(dict.fromkeys(reasons))
         priorities.append(priority)
-        summaries.append("; ".join(short_actions[:2]))
+        production_flags.append(production)
+        verification_flags.append(verification)
+        summaries.append("; ".join(short[:2]))
         detailed.append(" ".join(actions[:3]))
         rationales.append("; ".join(reasons[:3]))
 
@@ -254,9 +247,337 @@ def build_field_actions(fields: pd.DataFrame) -> pd.DataFrame:
     output["priority_action"] = summaries
     output["recommended_action"] = detailed
     output["action_rationale"] = rationales
-    output["vs_farm_peak_ndvi"] = output["peak_ndvi"] - farm_peak if pd.notna(farm_peak) else np.nan
-    output["vs_farm_soil_score"] = output["soil_health_score"] - farm_soil if pd.notna(farm_soil) else np.nan
+    output["production_investigation_flag"] = production_flags
+    output["data_verification_flag"] = verification_flags
+    output["potential_production_constraints"] = potential_constraints
+    output["potential_constraint_evidence"] = constraint_evidence
+    output = output.drop(columns=["_decline_num"], errors="ignore")
     return output
+
+
+def build_recommendations(fields: pd.DataFrame) -> dict[str, list[dict[str, Any]]]:
+    """Return evidence-based investigation lists in four explicit categories."""
+    categories: dict[str, list[dict[str, Any]]] = {
+        "Production investigation": [],
+        "Soil score limitation": [],
+        "Potential production constraint": [],
+        "Data verification": [],
+    }
+    if fields.empty:
+        return categories
+
+    for _, row in fields.iterrows():
+        slug = str(row["field_slug"])
+        crop = str(row.get("crop_name", "Unknown"))
+        dev = pd.to_numeric(row.get("crop_peak_ndvi_dev"), errors="coerce")
+        confidence = str(row.get("observation_confidence", "n/a"))
+        if bool(row.get("data_verification_flag")):
+            categories["Data verification"].append(
+                {
+                    "field_slug": slug,
+                    "crop_name": crop,
+                    "priority": "High" if row.get("action_priority") == "High" else "Medium",
+                    "trigger": (
+                        f"{_number(row.get('ndvi_usable_scene_count'), 0)} usable scene(s); "
+                        f"{confidence.lower()} observation confidence"
+                    ),
+                    "evidence": (
+                        f"Observed peak NDVI {_number(row.get('peak_ndvi'), 2)} "
+                        f"({_signed(dev, 2)} vs {crop.lower()} median); "
+                        f"confidence basis: {row.get('observation_confidence_reason', 'sparse cadence')}."
+                    ),
+                    "confidence": "Data limitation — low confidence in canopy inference",
+                    "next_check": (
+                        f"Check scene dates and cloud masking; compare with other {crop.lower()} "
+                        "fields and verify peak timing before attributing performance to soil or management."
+                    ),
+                }
+            )
+        if bool(row.get("production_investigation_flag")):
+            pieces = [
+                f"crop-relative peak NDVI {_signed(dev, 2)}",
+            ]
+            if pd.notna(row.get("post_peak_decline_per_30d")):
+                pieces.append(
+                    f"post-peak change {_number(row.get('post_peak_decline_per_30d'), 2)} NDVI/30 d"
+                )
+            if pd.notna(row.get("persistent_low_pct")):
+                pieces.append(
+                    f"persistent low-canopy area {_pct(row.get('persistent_low_pct'))}"
+                )
+            categories["Production investigation"].append(
+                {
+                    "field_slug": slug,
+                    "crop_name": crop,
+                    "priority": str(row.get("action_priority", "Medium")),
+                    "trigger": "Canopy performance below crop-relative expectation",
+                    "evidence": "; ".join(pieces) + f" ({confidence.lower()} observation confidence).",
+                    "confidence": f"{confidence} observation confidence; exploratory association",
+                    "next_check": str(row.get("recommended_action", "")),
+                }
+            )
+
+        soil_label = str(row.get("largest_score_limitation", "") or "")
+        soil_gap = pd.to_numeric(row.get("largest_score_gap_points"), errors="coerce")
+        if soil_label and np.isfinite(soil_gap) and soil_gap >= 6.0:
+            score = pd.to_numeric(row.get("limiting_component_score"), errors="coerce")
+            categories["Soil score limitation"].append(
+                {
+                    "field_slug": slug,
+                    "crop_name": crop,
+                    "priority": "Review" if soil_gap >= 8 else "Monitor",
+                    "trigger": f"Largest soil score limitation: {soil_label}",
+                    "evidence": (
+                        f"{soil_label} contributes {_number(soil_gap, 1)} weighted gap points to "
+                        f"the score (component score {_number(score, 0)}/100; "
+                        f"weight × (100 − score)). This explains the index reduction only, "
+                        "not a demonstrated production constraint."
+                    ),
+                    "confidence": "Score arithmetic — high; production impact — not established",
+                    "next_check": (
+                        "Confirm the underlying soil property with a soil test and field inspection; "
+                        "pair this score limitation with canopy, weather or spatial evidence before acting."
+                    ),
+                }
+            )
+        constraints = str(row.get("potential_production_constraints", "") or "")
+        if constraints:
+            categories["Potential production constraint"].append(
+                {
+                    "field_slug": slug,
+                    "crop_name": crop,
+                    "priority": str(row.get("action_priority", "Medium")),
+                    "trigger": f"Potential production constraint: {constraints}",
+                    "evidence": (
+                        f"{row.get('potential_constraint_evidence', '')}; crop-relative peak NDVI "
+                        f"{_signed(dev, 2)}"
+                        + (
+                            f"; persistent low area {_pct(row.get('persistent_low_pct'))}"
+                            if pd.notna(row.get("persistent_low_pct"))
+                            else ""
+                        )
+                        + "."
+                    ),
+                    "confidence": "Low–moderate — soil signal plus canopy/spatial consistency; not causal",
+                    "next_check": (
+                        "Test the candidate constraint directly (soil moisture/compaction or relevant "
+                        "soil test) and compare with the field's dry-period canopy response before treatment."
+                    ),
+                }
+            )
+
+    # High priorities first; deterministic field tie-break.
+    order = {"High": 0, "Medium": 1, "Monitor": 2, "Review": 2, "Maintain": 3}
+    for key in categories:
+        categories[key].sort(
+            key=lambda item: (order.get(item.get("priority", ""), 9), item["field_slug"])
+        )
+    return categories
+
+
+def build_executive_summary(
+    fields: pd.DataFrame,
+    baseline: dict[str, Any],
+    hypotheses: list[dict[str, Any]],
+    recommendations: dict[str, list[dict[str, Any]]],
+    coverage: dict[str, Any],
+    year: int,
+) -> dict[str, Any]:
+    """Concise answer to What happened / why / confidence / what next."""
+    target = baseline.get("target", {}) if isinstance(baseline, dict) else {}
+    reference = baseline.get("reference_excluding_target", {}) if isinstance(baseline, dict) else {}
+    if fields.empty:
+        return {"questions": []}
+    crops = fields["crop_name"].fillna("Unknown").value_counts().to_dict()
+    crop_phrase = ", ".join(f"{count} {crop}" for crop, count in crops.items())
+    peak_min = float(fields["peak_ndvi"].min())
+    peak_max = float(fields["peak_ndvi"].max())
+    peak_min_row = fields.loc[fields["peak_ndvi"].idxmin()]
+    peak_max_row = fields.loc[fields["peak_ndvi"].idxmax()]
+    conf_series = (
+        fields["observation_confidence"].fillna("n/a").astype(str)
+        if "observation_confidence" in fields.columns
+        else pd.Series("n/a", index=fields.index)
+    )
+    conf_counts = conf_series.value_counts().to_dict()
+    low_fields = fields.loc[conf_series.str.lower() == "low", "field_slug"].astype(str).tolist()
+    precip = target.get("precip_mm")
+    precip_pct = target.get("precip_anomaly_pct")
+    precip_excl = target.get("precip_anomaly_pct_excl_target")
+    heat = target.get("extreme_heat_days")
+    heat_base = baseline.get("extreme_heat_days_mean")
+    heat_excl = reference.get("extreme_heat_days_mean")
+    gdd_pct_excl = target.get("gdd_anomaly_pct_excl_target")
+
+    what_happened = (
+        f"The {year} growing season received {_number(precip, 0)} mm (Apr 1–Oct 31), "
+        f"{_signed(precip_pct, 0, '%')} versus the {len(baseline.get('baseline_years', []))}-year "
+        f"reference mean and {_signed(precip_excl, 0, '%')} versus the reference excluding {year}. "
+        f"Days ≥35 °C averaged {_number(heat, 1)} versus {_number(heat_base, 1)} "
+        f"({_number(heat_excl, 1)} excluding {year}). Across {len(fields)} fields ({crop_phrase}), "
+        f"observed peak NDVI ranged {_number(peak_min, 2)} to {_number(peak_max, 2)}."
+    )
+    verdict_phrase = "; ".join(
+        f"{item['id']} {item['verdict'].lower()}" for item in hypotheses
+    )
+    strong_low = [
+        item
+        for item in recommendations.get("Production investigation", [])
+        if str(item.get("priority")) == "High"
+    ]
+    exceptions: list[str] = []
+    if "crop_peak_ndvi_dev" in fields.columns and fields["crop_peak_ndvi_dev"].notna().any():
+        best_rel = fields.sort_values("crop_peak_ndvi_dev", ascending=False).iloc[0]
+        adequate = fields.loc[conf_series.str.lower() != "low"]
+        if adequate.empty:
+            adequate = fields
+        worst_rel = adequate.sort_values("crop_peak_ndvi_dev", ascending=True).iloc[0]
+        exceptions.append(
+            f"{best_rel['field_slug']} leads on crop-relative canopy ({_signed(best_rel['crop_peak_ndvi_dev'], 2)} NDVI) "
+            f"while {worst_rel['field_slug']} is weakest among adequately observed fields "
+            f"({_signed(worst_rel['crop_peak_ndvi_dev'], 2)})."
+        )
+    what_might_explain = (
+        f"Explicit tests gave: {verdict_phrase}. Crop-relative comparisons and observation "
+        "confidence were applied before interpreting soil or weather effects. "
+        + " ".join(exceptions)
+    )
+    how_confident = (
+        f"Observation confidence is "
+        + ", ".join(f"{count} {label.lower()}" for label, count in conf_counts.items())
+        + f"; low-confidence field(s): {', '.join(low_fields) if low_fields else 'none'}. "
+        f"Only {coverage.get('weather_profiles', {}).get('distinct_profiles', 'a few')} distinct "
+        "weather profiles exist across fields, so weather evidence is temporal rather than a "
+        "cross-field correlation. Spatial persistence is available on "
+        f"{coverage.get('spatial_fields', 0)}/{len(fields)} fields."
+    )
+    next_items = []
+    for category in (
+        "Data verification",
+        "Production investigation",
+        "Potential production constraint",
+        "Soil score limitation",
+    ):
+        items = recommendations.get(category, [])
+        if items:
+            first = items[0]
+            next_items.append(
+                f"{category}: {first['field_slug']} — {first['next_check']}"
+            )
+    what_next = (
+        "Prioritise these checks: " + " | ".join(next_items[:4])
+        if next_items
+        else "No field-level trigger was generated in this run; continue routine monitoring."
+    )
+    return {
+        "questions": [
+            {"key": "what_happened", "question": "What happened?", "answer": what_happened},
+            {"key": "what_might_explain", "question": "What might explain it?", "answer": what_might_explain},
+            {"key": "how_confident", "question": "How confident are we?", "answer": how_confident},
+            {"key": "what_next", "question": "What should be investigated next?", "answer": what_next},
+        ],
+        "peak_leader": str(peak_max_row["field_slug"]),
+        "peak_leader_value": float(peak_max_row["peak_ndvi"]),
+        "peak_laggard": str(peak_min_row["field_slug"]),
+        "peak_laggard_value": float(peak_min_row["peak_ndvi"]),
+        "low_confidence_fields": low_fields,
+    }
+
+
+def build_key_exceptions(fields: pd.DataFrame, matrix: dict[str, Any]) -> list[dict[str, Any]]:
+    """Highlight agronomically interesting contradictions rather than a single ranking."""
+    if fields.empty:
+        return []
+    exceptions: list[dict[str, Any]] = []
+    work = fields.copy()
+    work["_dev"] = pd.to_numeric(work.get("crop_peak_ndvi_dev"), errors="coerce")
+    work["_soil"] = pd.to_numeric(work.get("soil_health_score"), errors="coerce")
+    conf_series = (
+        work["observation_confidence"].astype(str)
+        if "observation_confidence" in work.columns
+        else pd.Series("n/a", index=work.index)
+    )
+    confident = work.loc[conf_series.str.lower() != "low"]
+
+    if not confident.empty:
+        best = confident.sort_values("_dev", ascending=False).iloc[0]
+        worst = confident.sort_values("_dev", ascending=True).iloc[0]
+        exceptions.append(
+            {
+                "field_slug": str(best["field_slug"]),
+                "theme": "Positive deviance / low soil score",
+                "text": (
+                    f"{best['field_slug']} leads its crop on observed canopy ({_signed(best['_dev'], 2)} NDVI "
+                    f"vs crop median) with a Soil Health Score of {_number(best['_soil'], 1)}; "
+                    "investigate management and crop history as possible explanations."
+                ),
+            }
+        )
+        exceptions.append(
+            {
+                "field_slug": str(worst["field_slug"]),
+                "theme": "Weakest adequately observed crop-relative performance",
+                "text": (
+                    f"{worst['field_slug']} trails its crop median by {_signed(worst['_dev'], 2)} NDVI "
+                    f"with {worst.get('observation_confidence', 'n/a').lower()} observation confidence."
+                ),
+            }
+        )
+
+    low_conf = work.loc[conf_series.str.lower() == "low"]
+    for _, row in low_conf.iterrows():
+        exceptions.append(
+            {
+                "field_slug": str(row["field_slug"]),
+                "theme": "Data verification before agronomic conclusion",
+                "text": (
+                    f"{row['field_slug']} shows {_number(row.get('peak_ndvi'), 2)} peak NDVI with only "
+                    f"{_number(row.get('ndvi_usable_scene_count'), 0)} usable scenes; its "
+                    f"Soil Health Score ({_number(row.get('soil_health_score'), 1)}) does not resolve "
+                    "whether canopy timing or growing conditions explain the observation."
+                ),
+            }
+        )
+    if work["_soil"].notna().any():
+        lowest_awc = work.loc[pd.to_numeric(work.get("total_aws_inches"), errors="coerce").idxmin()]
+        exceptions.append(
+            {
+                "field_slug": str(lowest_awc["field_slug"]),
+                "theme": "Low AWC with favourable canopy",
+                "text": (
+                    f"{lowest_awc['field_slug']} has the lowest available water capacity "
+                    f"({_number(lowest_awc.get('total_aws_inches'), 1)} in) yet its crop-relative "
+                    f"peak deviation is {_signed(lowest_awc.get('crop_peak_ndvi_dev'), 2)} NDVI; "
+                    "this is a resilience question, not automatic evidence of a production constraint."
+                ),
+            }
+        )
+    pairs = matrix.get("pairs", {}) if isinstance(matrix, dict) else {}
+    om = pairs.get("avg_om_pct__peak_ndvi")
+    if om and om.get("pearson_r") is not None:
+        loo = om.get("leave_one_out") or {}
+        sens = om.get("exclude_low_confidence") or {}
+        text = (
+            f"Organic matter vs peak NDVI: r = {om['pearson_r']:+.2f} (n={om['n']}). "
+        )
+        if loo.get("available"):
+            text += (
+                f"Removing {loo.get('most_influential_field')} changes r to "
+                f"{loo.get('most_influential_r'):+.2f}."
+            )
+        if sens.get("available"):
+            text += (
+                f" Excluding low-confidence field(s) gives r = {sens.get('r'):+.2f}"
+                + (" — a sign change." if sens.get("sign_changed") else ".")
+            )
+        exceptions.append(
+            {
+                "field_slug": loo.get("most_influential_field", "—"),
+                "theme": "Sensitivity warning: apparent organic-matter association",
+                "text": text + " Treat this as fragile exploratory evidence, not a leading driver.",
+            }
+        )
+    return exceptions
 
 
 def build_narrative(
@@ -267,375 +588,208 @@ def build_narrative(
     year: int,
     coverage: dict[str, Any],
     warnings: list[str],
+    hypotheses: list[dict[str, Any]] | None = None,
+    recommendations: dict[str, list[dict[str, Any]]] | None = None,
+    matrix: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return headline cards, narrative sections, and priority summaries."""
+    """Return headline cards, executive summary, distributed interpretation and priorities."""
+    hypotheses = hypotheses or []
+    recommendations = recommendations or build_recommendations(fields)
+    matrix = matrix or {}
     if fields.empty:
         return {
             "headline_cards": [],
+            "executive_summary": {"questions": []},
             "sections": [],
             "priority_fields": [],
-            "variable_importance": {},
+            "key_exceptions": [],
+            "recommendations": recommendations,
         }
 
-    ranked_ndvi = fields.sort_values("peak_ndvi", ascending=False, na_position="last")
-    ranked_soil = fields.sort_values("soil_health_score", ascending=False, na_position="last")
-    top_ndvi = ranked_ndvi.iloc[0]
-    bottom_ndvi = ranked_ndvi.iloc[-1]
-    second_ndvi = ranked_ndvi.iloc[1] if len(ranked_ndvi) > 1 else None
-    top_soil = ranked_soil.iloc[0]
-    bottom_soil = ranked_soil.iloc[-1]
-    farm_peak = float(fields["peak_ndvi"].mean())
-    farm_soil = float(fields["soil_health_score"].mean())
-    total_acres = float(fields["area_acres"].sum())
-    crop_counts = fields["crop_name"].fillna("Unknown").value_counts().to_dict()
-    crop_phrase = ", ".join(f"{count} {crop}" for crop, count in crop_counts.items())
-
-    target_row = {}
-    if not weather_yearly.empty:
-        target_rows = weather_yearly.loc[weather_yearly["year"] == int(year)]
-        if not target_rows.empty:
-            target_row = target_rows.iloc[0].to_dict()
-    precip = target_row.get("precip_mm")
-    precip_base = baseline.get("precip_mm_mean")
-    precip_anom = target_row.get("precip_anomaly_mm")
-    precip_pct = target_row.get("precip_anomaly_pct")
-    gdd = target_row.get("gdd")
-    gdd_base = baseline.get("gdd_mean")
-    gdd_anom = target_row.get("gdd_anomaly")
-    gdd_pct = target_row.get("gdd_anomaly_pct")
-    extreme_heat = target_row.get("extreme_heat_days")
-    extreme_base = baseline.get("extreme_heat_days_mean")
-    heat_days = target_row.get("heat_days")
-    heat_base = baseline.get("heat_days_mean")
-    heavy_rain = target_row.get("heavy_rain_days")
-    heavy_base = baseline.get("heavy_rain_days_mean")
-
-    limiting_counts = fields["limiting_component"].fillna("Unknown").value_counts()
-    most_common_limiter = limiting_counts.index[0] if not limiting_counts.empty else "n/a"
-    drainage_counts = fields["drainage_class"].fillna("Unknown").value_counts()
-    drainage_phrase = "; ".join(f"{count} {label}" for label, count in drainage_counts.items())
-
-    weather_condition = "drier than the 5-year baseline"
-    if isinstance(precip_anom, (int, float)) and precip_anom > 20:
-        weather_condition = "wetter than the 5-year baseline"
-    elif isinstance(precip_anom, (int, float)) and abs(precip_anom) <= 20:
-        weather_condition = "close to the 5-year baseline"
+    executive = build_executive_summary(
+        fields, baseline, hypotheses, recommendations, coverage, year
+    )
+    exceptions = build_key_exceptions(fields, matrix)
+    target = baseline.get("target", {}) if isinstance(baseline, dict) else {}
+    precip = target.get("precip_mm")
+    precip_pct = target.get("precip_anomaly_pct")
+    precip_excl = target.get("precip_anomaly_pct_excl_target")
+    heat = target.get("extreme_heat_days")
+    heat_base = baseline.get("extreme_heat_days_mean")
+    rel_series = (
+        pd.to_numeric(fields["crop_peak_ndvi_dev"], errors="coerce")
+        if "crop_peak_ndvi_dev" in fields.columns
+        else pd.Series(np.nan, index=fields.index)
+    )
+    ranked_rel = fields.assign(_rel_sort=rel_series).sort_values(
+        "_rel_sort", ascending=False, na_position="last"
+    )
+    top_rel = ranked_rel.iloc[0]
+    conf_series = (
+        fields["observation_confidence"].fillna("n/a").astype(str)
+        if "observation_confidence" in fields.columns
+        else pd.Series("n/a", index=fields.index)
+    )
+    low_conf = fields.loc[conf_series.str.lower() == "low", "field_slug"].astype(str).tolist()
 
     headline_cards = [
         {
-            "eyebrow": "Canopy performance",
-            "title": f"{top_ndvi['field_slug']} leads 2023 peak NDVI",
-            "text": (
-                f"Farm-average peak NDVI is {_number(farm_peak, 2)}, ranging from "
-                f"{_number(bottom_ndvi['peak_ndvi'], 2)} ({bottom_ndvi['field_slug']}) to "
-                f"{_number(top_ndvi['peak_ndvi'], 2)} ({top_ndvi['field_slug']}). "
-                f"The 2023 portfolio is {crop_phrase} across {len(fields):,} fields and "
-                f"{_number(total_acres, 0)} acres."
+            "eyebrow": "What happened",
+            "title": (
+                f"{_number(precip, 0)} mm rainfall · "
+                f"{_signed(precip_pct, 0, '%')} vs five-year reference"
             ),
-            "tone": "green",
-        },
-        {
-            "eyebrow": "Weather & water",
-            "title": f"2023 was {weather_condition}",
             "text": (
-                f"Season precipitation averaged {_number(precip, 0)} mm "
-                f"({_signed(precip_pct, 0, '%')} vs the 2021–2025 mean of "
-                f"{_number(precip_base, 0)} mm), while growing degree days reached "
-                f"{_number(gdd, 0)} ({_signed(gdd_anom, 0)} vs baseline). Extreme-heat "
-                f"days averaged {_number(extreme_heat, 1)} versus "
-                f"{_number(extreme_base, 1)} in the baseline."
+                f"{_signed(precip_excl, 0, '%')} versus the reference excluding {year}; "
+                f"≥35 °C exposure averaged {_number(heat, 1)} days vs {_number(heat_base, 1)}. "
+                f"Observed peak NDVI ranged {_number(fields['peak_ndvi'].min(), 2)}–"
+                f"{_number(fields['peak_ndvi'].max(), 2)} across {len(fields)} fields."
             ),
             "tone": "amber",
         },
         {
-            "eyebrow": "Soil sustainability",
-            "title": f"Soil Health Score averages {_number(farm_soil, 0)} / 100",
+            "eyebrow": "What might explain it",
+            "title": "; ".join(f"{item['id']}: {item['verdict']}" for item in hypotheses[:4]),
             "text": (
-                f"{top_soil['field_slug']} scores highest at "
-                f"{_number(top_soil['soil_health_score'], 1)}, led by "
-                f"{_number(top_soil.get('avg_om_pct'), 1)}% organic matter and "
-                f"{_number(top_soil.get('total_aws_inches'), 1)} in available water. "
-                f"{bottom_soil['field_slug']} is lowest at "
-                f"{_number(bottom_soil['soil_health_score'], 1)}; {most_common_limiter.lower()} "
-                "is the most frequent limiting factor across the farm."
+                f"{top_rel['field_slug']} leads on crop-relative canopy "
+                f"({_signed(top_rel.get('crop_peak_ndvi_dev'), 2)} NDVI). "
+                "Crop-relative peers and observation confidence come before soil or weather attribution."
+            ),
+            "tone": "green",
+        },
+        {
+            "eyebrow": "How confident",
+            "title": (
+                f"{len(low_conf)} field(s) low confidence"
+                if low_conf
+                else "Observation confidence adequate"
+            ),
+            "text": (
+                f"Low confidence: {', '.join(low_conf) if low_conf else 'none'}. Only "
+                f"{coverage.get('weather_profiles', {}).get('distinct_profiles', 'few')} distinct "
+                "weather profiles exist across fields, so weather is assessed through time-linked events. "
+                "Spatial persistence is available on "
+                f"{coverage.get('spatial_fields', 0)}/{len(fields)} fields."
             ),
             "tone": "blue",
         },
     ]
 
-    variable_importance = build_variable_importance(
-        fields, target_row, baseline, year
+    section_crop_counts = fields["crop_name"].fillna("Unknown").value_counts().to_dict()
+    crop_phrase = ", ".join(
+        f"{count} {crop}" for crop, count in section_crop_counts.items()
     )
-
-    sections: list[dict[str, Any]] = []
-
-    # 0. What mattered most: explicit variable-importance synthesis.
-    importance_bullets: list[str] = []
-    associations = variable_importance["associations_with_peak_ndvi"]
-    if associations:
-        association_text = ", ".join(
-            f"{item['variable']} (r = {item['pearson_r']:+.2f}, n = {item['n_fields']})"
-            for item in associations[:3]
-        )
-        importance_bullets.append(
-            f"Strongest field-level associations with {year} peak NDVI: "
-            + association_text
-            + ". Ranked by absolute Pearson correlation; treat as screening clues."
-        )
-    limiter = variable_importance["most_common_limiting_component"]
-    if limiter["component"] != "n/a":
-        importance_bullets.append(
-            f"Most frequent soil constraint: {limiter['component']} "
-            f"({limiter['fields']} of {limiter['field_count']} fields), which connects "
-            "the soil limitation to the canopy and soil priority ranks."
-        )
-    importance_bullets.append(
-        f"Weather backdrop: season precipitation averaged {_number(precip, 0)} mm "
-        f"({_signed(precip_pct, 0, '%')} vs baseline) with {_number(gdd, 0)} GDD "
-        f"({_signed(gdd_anom, 0)} vs baseline) and {_number(extreme_heat, 1)} "
-        f"extreme-heat days vs {_number(extreme_base, 1)} in the baseline."
-    )
-    bottom_count = max(1, round(len(fields) * 0.3))
-    lowest_fields = ranked_ndvi.tail(bottom_count)
-    if not lowest_fields.empty:
-        lowest_names = ", ".join(
-            f"{row['field_slug']} ({row.get('crop_name', 'crop n/a')}, "
-            f"{_number(row.get('peak_ndvi'), 2)})"
-            for _, row in lowest_fields.iterrows()
-        )
-        importance_bullets.append(
-            "Lowest-NDVI fields to cross-check first: " + lowest_names
-            + "; compare their soil, moisture, and weather flags before acting."
-        )
-    importance_bullets.append(variable_importance["caveat"])
-    leading_phrase = ", ".join(
-        item["variable"] for item in variable_importance["leading_variables"][:3]
-    ) or "canopy, weather, and soil signals"
-    sections.append(
+    sections = [
         {
-            "title": f"What mattered most in {year}",
+            "title": "Canopy performance relative to crop peers",
             "paragraph": (
-                f"In {year}, the leading screening signals were {leading_phrase}. "
-                "Canopy vigour plus these soil and weather signals should be read "
-                "together as first-pass filters, not as a yield model: crop mix and "
-                "sparse scene cadence can also shape the pattern."
+                f"The portfolio comprises {crop_phrase}. Within-crop comparison replaces "
+                "whole-farm peak ranking as the primary performance lens. "
+                f"{top_rel['field_slug']} ({top_rel.get('crop_name', 'crop n/a')}) has the largest positive "
+                f"deviation from its crop median ({_signed(top_rel.get('crop_peak_ndvi_dev'), 2)} NDVI)."
             ),
-            "bullets": importance_bullets,
-        }
-    )
-
-    # 1. Canopy and crop performance.
-    performance_bullets = [
-        f"Top peak NDVI: {_field_phrase(top_ndvi)}"
-        + (f", followed by {_field_phrase(second_ndvi)}." if second_ndvi is not None else "."),
-        f"Lowest peak NDVI: {_field_phrase(bottom_ndvi)}; farm spread is "
-        f"{_number(float(top_ndvi['peak_ndvi']) - float(bottom_ndvi['peak_ndvi']), 2)} NDVI units.",
-        f"2023 CDL crop mix: {crop_phrase}; dominant-crop purity is "
-        f"{_number(fields['crop_purity_pct'].min(), 1)}–{_number(fields['crop_purity_pct'].max(), 1)}% across fields.",
-    ]
-    sparse_fields = fields.loc[fields["ndvi_usable_scene_count"] < 6]
-    if not sparse_fields.empty:
-        sparse_names = ", ".join(
-            f"{row['field_slug']} ({int(row['ndvi_usable_scene_count'])} scenes)"
-            for _, row in sparse_fields.iterrows()
-        )
-        performance_bullets.append(
-            "Sparse 2023 Sentinel cadence on "
-            + sparse_names
-            + " means peak timing and seasonal curves should be read with extra caution."
-        )
-    low_valid_total = int(fields["ndvi_low_valid_excluded"].sum())
-    if low_valid_total:
-        performance_bullets.append(
-            f"{low_valid_total} low-valid scene(s) (<10% valid pixels) were excluded from "
-            "NDVI metrics and plots to avoid cloud/mask artefacts."
-        )
-    sections.append(
+            "bullets": [
+                f"{row['field_slug']} ({row.get('crop_name')}): peak {_number(row.get('peak_ndvi'), 2)}, "
+                f"crop deviation {_signed(row.get('crop_peak_ndvi_dev'), 2)}, "
+                f"confidence {row.get('observation_confidence')}."
+                for _, row in ranked_rel.head(3).iterrows()
+            ]
+            + [
+                f"{row['field_slug']} ({row.get('crop_name')}): peak {_number(row.get('peak_ndvi'), 2)}, "
+                f"crop deviation {_signed(row.get('crop_peak_ndvi_dev'), 2)}, "
+                f"confidence {row.get('observation_confidence')}."
+                for _, row in ranked_rel.tail(2).iterrows()
+            ],
+        },
         {
-            "title": "Canopy performance & crop pattern",
+            "title": "Weather timing versus canopy change",
             "paragraph": (
-                f"Peak NDVI is the highest usable scene-level field mean for {year} and is a "
-                "relative canopy-vigour indicator, not a yield forecast. "
-                f"The {year} CDL composition is {crop_phrase}, so compare fields "
-                "within crop first."
+                f"{year} was dry and hot relative to both the five-year reference "
+                f"({_signed(precip_pct, 0, '%')} rainfall) and the reference excluding {year} "
+                f"({_signed(precip_excl, 0, '%')} rainfall). The linked three-panel timeline is the "
+                "primary place to inspect whether individual field declines followed dry spells or heat exposure."
             ),
-            "bullets": performance_bullets,
-        }
-    )
-
-    # 2. Weather and climate.
-    precip_text = (
-        f"Season precipitation (Apr 1–Oct 31) averaged {_number(precip, 0)} mm, "
-        f"{_signed(precip_anom, 0)} mm ({_signed(precip_pct, 0, '%')}) versus the "
-        f"{len(baseline.get('baseline_years', []))}-year baseline mean of "
-        f"{_number(precip_base, 0)} mm."
-    )
-    gdd_text = (
-        f"Growing degree days (base 10 °C, cap 30 °C) averaged {_number(gdd, 0)}, "
-        f"{_signed(gdd_anom, 0)} GDD ({_signed(gdd_pct, 0, '%')}) versus the "
-        f"baseline mean of {_number(gdd_base, 0)}."
-    )
-    heat_text = (
-        f"Days with maximum temperature ≥30 °C averaged {_number(heat_days, 1)} "
-        f"({_signed(heat_days - heat_base if isinstance(heat_days, (int, float)) and isinstance(heat_base, (int, float)) else np.nan, 1)} vs baseline), "
-        f"and extreme-heat days ≥35 °C averaged {_number(extreme_heat, 1)} vs "
-        f"{_number(extreme_base, 1)} in the baseline."
-    )
-    rain_text = (
-        f"Heavy-rain days (≥25 mm/day) averaged {_number(heavy_rain, 1)} vs "
-        f"{_number(heavy_base, 1)} in the baseline."
-    )
-    sections.append(
+            "bullets": [
+                f"{item['id']} — {item['summary']} Verdict: {item['verdict']}."
+                for item in hypotheses
+                if item["id"] == "H3"
+            ],
+        },
         {
-            "title": "Weather & climate context",
-            "paragraph": precip_text,
-            "bullets": [gdd_text, heat_text, rain_text],
-        }
-    )
-
-    # 3. Soil health.
-    top_soil_list = ", ".join(
-        f"{row['field_slug']} ({_number(row['soil_health_score'], 1)})"
-        for _, row in ranked_soil.head(3).iterrows()
-    )
-    bottom_soil_list = ", ".join(
-        f"{row['field_slug']} ({_number(row['soil_health_score'], 1)})"
-        for _, row in ranked_soil.tail(3).sort_values("soil_health_score").iterrows()
-    )
-    soil_bullets = [
-        f"Highest Soil Health Scores: {top_soil_list}.",
-        f"Lowest Soil Health Scores: {bottom_soil_list}.",
-        f"Drainage classes: {drainage_phrase}. "
-        f"Most common limiting component: {most_common_limiter} "
-        f"({int(limiting_counts.iloc[0])} of {len(fields)} fields).",
-        f"Organic matter ranges {_number(fields['avg_om_pct'].min(), 1)}–"
-        f"{_number(fields['avg_om_pct'].max(), 1)}% and available water capacity "
-        f"ranges {_number(fields['total_aws_inches'].min(), 1)}–"
-        f"{_number(fields['total_aws_inches'].max(), 1)} in.",
-    ]
-    terrain_status = coverage.get("terrain_statuses")
-    if terrain_status:
-        status_parts: list[str] = []
-        for status, count in terrain_status.items():
-            label = str(status)
-            if label == "skipped_backend_unavailable":
-                status_parts.append(
-                    f"conditioning backend unavailable for {count} field(s) (unconditioned DEM used)"
-                )
-            elif label in {"ok", "conditioned", "complete", "completed", "success"}:
-                status_parts.append(f"conditioned for {count} field(s)")
-            else:
-                status_parts.append(f"{label} for {count} field(s)")
-        soil_bullets.append(
-            "DEM conditioning: " + "; ".join(status_parts)
-            + ". Slope and risk components are screening proxies."
-        )
-    sections.append(
-        {
-            "title": "Soil health & sustainability",
+            "title": "Do favourable soil scores translate into canopy performance?",
             "paragraph": (
-                "The Soil Health Score is a transparent 0–100 weighted index of organic "
-                "matter (25%), pH (15%), available water capacity (20%), CEC (15%), "
-                "drainage class (10%), erosion risk (7.5%), and median slope (7.5%). "
-                "It is designed for comparing fields and prioritising scouting, not for "
-                "replacing lab tests or soil conservation planning."
+                "The Soil Health Score remains a transparent heuristic index. Its largest weighted gap is "
+                "a score-accounting limitation (weight × (100 − component score)); it becomes a potential "
+                "production constraint only where canopy, weather or spatial evidence also aligns."
             ),
-            "bullets": soil_bullets,
-        }
-    )
-
-    # 4. Recommended next steps by priority tier.
-    priority_order = {"High": 0, "Medium": 1, "Maintain": 2}
-    ranked_fields = fields.copy()
-    ranked_fields["_order"] = ranked_fields["action_priority"].map(priority_order).fillna(3)
-    ranked_fields = ranked_fields.sort_values(
-        ["_order", "ndvi_rank", "soil_rank", "field_slug"]
-    )
-    next_steps = [
-        f"{row['field_slug']} ({row['action_priority']}): {row['priority_action']} — "
-        f"{row['action_rationale']}."
-        for _, row in ranked_fields.head(6).iterrows()
+            "bullets": [
+                f"{item['id']} — {item['title']}: {item['verdict']}. {item['summary']}"
+                for item in hypotheses
+            ]
+            + [
+                "Largest score limitation is reported separately from potential production constraints in "
+                "the field table and management priorities."
+            ],
+        },
+        {
+            "title": "Evidence-based investigation priorities",
+            "paragraph": (
+                "Recommendations are split into production investigation, soil score limitation, potential "
+                "production constraint and data verification so a high priority never hides why a field was flagged."
+            ),
+            "bullets": [
+                f"{category}: {len(items)} field(s)"
+                for category, items in recommendations.items()
+            ],
+        },
+        {
+            "title": "Data confidence and method limits",
+            "paragraph": (
+                "Every comparison is generated from the canonical runtime inputs; formulas, source paths "
+                "and coverage are recorded in manifest.json. Exploratory associations are not causal proof."
+            ),
+            "bullets": [
+                f"Observation confidence: {fields['observation_confidence'].value_counts().to_dict()}; "
+                f"low-confidence field(s): {', '.join(low_conf) if low_conf else 'none'}.",
+                f"Distinct weather profiles across fields: {coverage.get('weather_profiles', {}).get('distinct_profiles', 'n/a')}.",
+                "Sample rules: correlations require ≥6 complete pairs; 4–5 pairs are descriptive scatter/medians only; "
+                "smaller samples are descriptive summaries. Corn (n=3) never receives crop-specific correlation or trend lines.",
+                "Weather thresholds 30/35 °C are temperature exposure indicators, not crop-specific heat-stress criteria.",
+                f"Run warnings: {'; '.join(warnings[:5]) if warnings else 'none'}.",
+            ],
+        },
     ]
-    rotation_bullets: list[str] = []
-    if rotation is not None and not rotation.empty and "predicted_next_crop" in rotation.columns:
-        next_counts = rotation["predicted_next_crop"].fillna("Unknown").value_counts()
-        rotation_bullets.append(
-            "Heuristic rotation outlook for the next crop: "
-            + ", ".join(f"{count} field(s) {crop}" for crop, count in next_counts.items())
-            + "."
-        )
-        lower_confidence = rotation.loc[
-            rotation.get("rotation_confidence", pd.Series(dtype=str)).astype(str).str.lower() != "high"
-        ]
-        if not lower_confidence.empty:
-            names = ", ".join(str(slug) for slug in lower_confidence["field_slug"])
-            rotation_bullets.append(
-                "Lower-confidence rotation outlook on " + names + "; verify before planning."
+
+    priority_fields = []
+    for category in (
+        "Data verification",
+        "Production investigation",
+        "Potential production constraint",
+        "Soil score limitation",
+    ):
+        for item in recommendations.get(category, [])[:4]:
+            priority_fields.append(
+                {
+                    "field_slug": item["field_slug"],
+                    "priority": item["priority"],
+                    "category": category,
+                    "summary": item["trigger"],
+                    "detail": item["next_check"],
+                    "rationale": item["evidence"],
+                    "crop_name": item.get("crop_name", ""),
+                }
             )
-    sections.append(
-        {
-            "title": "Priority scouting & management",
-            "paragraph": (
-                "Priorities blend relative 2023 canopy performance with soil constraints. "
-                "Use them to sequence field visits and conservation planning, then validate "
-                "with in-field observations."
-            ),
-            "bullets": next_steps + rotation_bullets,
-        }
-    )
-
-    # 5. Coverage, methods, and limitations.
-    coverage_bullets = [
-        f"Fields analyzed: {coverage.get('fields_with_full_layers', len(fields))} "
-        f"of {coverage.get('field_count', len(fields))} discovered fields.",
-        f"Data coverage: NDVI {coverage.get('ndvi_fields', 0)}/{coverage.get('field_count', len(fields))} "
-        f"fields ({coverage.get('ndvi_usable_scenes_2023', 0)} usable 2023 scenes); "
-        f"soil {coverage.get('soil_fields', 0)}/{coverage.get('field_count', len(fields))}; "
-        f"terrain {coverage.get('terrain_fields', 0)}/{coverage.get('field_count', len(fields))}; "
-        f"weather {coverage.get('weather_fields', 0)}/{coverage.get('field_count', len(fields))}.",
-        "Climate baseline uses a fixed Apr 1–Oct 31 growing season for 2021–2025; "
-        "GDD uses base 10 °C and cap 30 °C.",
-        "Sentinel NDVI is a sparse scene series; low-valid scenes (<10% valid pixels) are "
-        "excluded and the remaining scene means are not daily measurements.",
-        "Weather comes from NASA POWER grid cells near each field centroid, not on-farm "
-        "sensors, so it does not capture tile drainage or field microclimate.",
-        "CDL is an annual classified crop layer confirming a label, not management, variety, "
-        "or yield; field-level CDL tables in this runtime stop at 2023.",
-        "The Soil Health Score is a heuristic comparative index; field-specific lab testing "
-        "and conservation planning should guide final decisions.",
-    ]
-    if warnings:
-        coverage_bullets.append("Run warnings: " + "; ".join(warnings[:6]))
-    sections.append(
-        {
-            "title": "Data coverage, methods & limitations",
-            "paragraph": (
-                "Every chart and table is generated directly from the canonical runtime "
-                "inputs; formulas, input paths, and coverage are recorded in manifest.json "
-                "alongside the HTML and CSV outputs."
-            ),
-            "bullets": coverage_bullets,
-        }
-    )
-
-    priority_fields = [
-        {
-            "field_slug": row["field_slug"],
-            "priority": row["action_priority"],
-            "summary": row["priority_action"],
-            "detail": row["recommended_action"],
-            "rationale": row["action_rationale"],
-            "crop_name": row.get("crop_name", ""),
-            "peak_ndvi": row.get("peak_ndvi"),
-            "soil_health_score": row.get("soil_health_score"),
-        }
-        for _, row in ranked_fields.iterrows()
-        if row["action_priority"] in {"High", "Medium"}
-    ]
 
     return {
         "headline_cards": headline_cards,
+        "executive_summary": executive,
         "sections": sections,
         "priority_fields": priority_fields,
-        "variable_importance": variable_importance,
+        "key_exceptions": exceptions,
+        "recommendations": recommendations,
+        "rotation_context": (
+            f"Rotation outlook retained as context only; {len(rotation)} field-year record(s) available."
+            if rotation is not None and not rotation.empty
+            else "No rotation outlook loaded."
+        ),
     }

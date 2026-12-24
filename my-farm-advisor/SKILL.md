@@ -49,7 +49,7 @@ Open the subtree index that matches the request:
   [references/non-us-soil-sources.md](references/non-us-soil-sources.md)). No silent cross-border fills.
 - Use **Terrain** for DEM source policy, elevation provenance, and terrain derivatives.
 - Use **EDA** for exploration, comparisons, correlations, visualization, and time series.
-- Use **Dashboards** for reusable interactive views: one aligned field-year chart set, or the grower-level Row Crop Intelligence dashboard covering every field across all farms under a grower with a field map, NDVI/weather/soil views, variable importance, and priority actions.
+- Use **Dashboards** for reusable interactive views: one aligned field-year chart set, or the grower-level Row Crop Intelligence investigation covering every field across all farms under a grower with an executive brief, H1–H4 hypothesis tests, a five-section layout (field map/crop-relative scorecard, canopy/variability + spatial explorer, field-linked weather timeline, soil limitations + guardrailed relationships, and investigation priorities), and confidence flags.
 - Use **Data Sources** for canonical data rebuilds and farm-level intelligence reporting.
 - Use **Strategy** for maturity planning and crop-strategy decisions.
 - Use **Weather** for NASA POWER weather acquisition and downstream farm weather analysis.

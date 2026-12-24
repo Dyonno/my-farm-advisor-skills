@@ -30,11 +30,14 @@ A healthy Iowa 2023 run prints:
   grower/year: ia-demo-grower / 2023
   farms: 1 (ia-demo-farm)
   fields: 10 · acres: 6,409
-  coverage: 10/10 fields with full layers; NDVI 80 usable 2023 scenes
+  coverage: 8/10 fields with full layers; NDVI 80 usable 2023 scenes
   avg peak NDVI: 0.638 (top: ia-r5 0.689)
   avg Soil Health Score: 79.3 / 100
   target weather: precip 509 mm, GDD 1,956
-  warnings: 1
+  warnings: 4
+    - Spatial NDVI persistence unavailable for ia-r5: usable scenes do not share an aligned grid.
+    - Spatial NDVI persistence unavailable for ia-r8: usable scenes do not share an aligned grid.
+    - 2 field(s) are missing one or more data layers.
     - 1 low-valid 2023 Sentinel scene(s) excluded (<10% valid pixels).
 ```
 
@@ -50,12 +53,18 @@ ${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/row-crop-intelligence/ia-dem
 ├── precip_cumulative_2023_vs_baseline.csv
 ├── ndvi_scenes_2021_2025.csv
 ├── crop_history_2019_2023.csv
+├── spatial_scene_metrics_2023.csv
+├── weather_event_metrics_2023.csv
+├── weather_scene_intervals_2023.csv
+├── relationship_sensitivity_2023.csv
+├── hypotheses_2023.csv
 └── manifest.json
 ```
 
-The HTML has Plotly.js inlined and is roughly 5 MB; charts, tables, field
-overlays, and tooltips work offline, while the optional Esri World Imagery
-basemap tiles need network access to display.
+The HTML has Plotly.js inlined and is roughly 5.9 MB; charts, tables, field
+overlays, timeline, relationship explorer, and spatial explorer work offline,
+while the optional Esri World Imagery basemap tiles need network access to
+display.
 
 ## Checking a run
 
@@ -73,6 +82,8 @@ print(manifest["summaries"])
 print("farms:", manifest["inputs"]["farms"])
 print("warnings:", manifest["warnings"])
 print("outputs:", {name: rec["bytes"] for name, rec in manifest["outputs"].items() if rec})
+print("hypotheses:", [(h["id"], h["verdict"], h["confidence"]) for h in manifest["summaries"]["hypotheses"]])
+print("rec counts:", manifest["summaries"]["recommendation_counts"])
 print("score components:", manifest["methods"]["soil_health_score"]["components"])
 PY
 ```
@@ -83,27 +94,47 @@ The tests use synthetic frames and do not need the runtime data:
 
 ```bash
 "${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" -m unittest \
-  discover -s my-farm-advisor/dashboards/row-crop-intelligence-dashboard/tests
+  discover -s my-farm-advisor/dashboards/row-crop-intelligence-dashboard/tests \
+  -p 'test_*.py'
 ```
 
-They cover Soil Health Score normalization, renormalization for missing
-components, GDD/precipitation/heat thresholds, fixed-season weather and baseline
-anomalies, cumulative precipitation bands, NDVI target-year summaries, action
-tiers, narrative generation, and Plotly figure builders.
+They cover Soil Health Score normalization and renormalization, GDD/
+precipitation/heat thresholds, fixed-season weather and baseline anomalies
+(including reference excluding target year), cumulative precipitation bands,
+NDVI target-year summaries, observation confidence and low-confidence
+suppression, crop-relative metrics, spatial persistence/chronic vs
+stress-induced area, relationship sample-size guardrails and H1–H4 verdicts,
+timeline payloads and shared-axis markup, panel markup, multi-farm aggregation,
+and HTML rendering.
 
 ## Visual and data check
 
 Open the HTML and confirm:
 
-- the header chips and KPI cards match `manifest.json` summaries
+- the header chips, KPI cards, and four-question executive brief match computed
+  values; H1–H4 cards show verdicts and confidence
 - all ten field polygons render and the map layer buttons switch metrics
-- the NDVI dropdown focuses a single field and still shows the farm average
-- the NDVI ranking and scorecard use the same peak NDVI values
+  (including crop-relative NDVI deviation, AWC, organic matter, within-field
+  IQR, persistent low area, Soil Health Score, slope, acreage)
+- the crop selector filters table rows, map fields, relationship traces, and
+  recommendation counts; Corn shows a descriptive-only warning with no
+  correlation or trend line
+- the timeline defaults to a spatial-available field, shows observed markers
+  distinct from interpolated segments, shares Apr 1–Oct 31 across its three
+  axes, and the cumulative deficit toggle retitles the axis `Deficit (mm)`
+- selecting a field from the timeline, canopy table, scorecard, or map updates
+  the linked labels, timeline, and spatial explorer
+- the spatial explorer renders SVG cells with chronic cells highlighted, or an
+  explicit unavailable message for `ia-r5` / `ia-r8`
+- the canopy metrics table flags `ia-r2` as Low observation confidence with
+  `suppressed` decline/persistence and no `nan`/`None` strings
 - the weather table highlights 2023 and matches `weather_farm_yearly_2021_2025.csv`
-- the stacked soil bars sum to the totals in `soil_health_components.csv`
-- the narrative opens with **What mattered most in 2023** and has no
-  `nan`/`None` strings; crop counts match the table
-- the footer states sources and limitations
+- the soil table shows the largest score limitation, and only `ia-r9` appears
+  as a potential production constraint
+- the relationship explorer respects sample rules and sensitivity outputs match
+  `relationship_sensitivity_2023.csv`
+- the five section headings and expandable methodology details are present; no
+  escaped confidence-badge HTML is visible
 
 ## Runtime smoke without the installer
 

@@ -26,13 +26,50 @@ ESRI_ATTRIBUTION = (
 
 LAYER_SPECS: list[dict[str, Any]] = [
     {
-        "label": "Peak NDVI",
-        "column": "peak_ndvi",
-        "colorbar": "Peak NDVI",
-        "colorscale": [[0.0, "#e8f1dd"], [0.5, "#8db36b"], [1.0, "#1f5f2e"]],
+        "label": "Crop-relative NDVI deviation",
+        "column": "crop_peak_ndvi_dev",
+        "colorbar": "NDVI vs crop median",
+        "colorscale": [[0.0, "#b6533c"], [0.5, "#eef1e8"], [1.0, "#1f6f4a"]],
+        "zmin": None,
+        "zmax": None,
+        "symmetric": True,
+        "fmt": ".2f",
+    },
+    {
+        "label": "Available water capacity",
+        "column": "total_aws_inches",
+        "colorbar": "AWC (in)",
+        "colorscale": [[0.0, "#f5ead4"], [0.5, "#7bb2cc"], [1.0, "#175b82"]],
+        "zmin": None,
+        "zmax": None,
+        "fmt": ".1f",
+    },
+    {
+        "label": "Organic matter",
+        "column": "avg_om_pct",
+        "colorbar": "Organic matter (%)",
+        "colorscale": [[0.0, "#f1eadc"], [0.5, "#93b06f"], [1.0, "#315a2e"]],
+        "zmin": None,
+        "zmax": None,
+        "fmt": ".1f",
+    },
+    {
+        "label": "Within-field NDVI variability",
+        "column": "within_field_iqr_ndvi",
+        "colorbar": "Within-field IQR",
+        "colorscale": [[0.0, "#eaf2ec"], [0.5, "#e0a24d"], [1.0, "#943d2f"]],
         "zmin": None,
         "zmax": None,
         "fmt": ".2f",
+    },
+    {
+        "label": "Persistent low-canopy area",
+        "column": "persistent_low_pct",
+        "colorbar": "Persistent low area (%)",
+        "colorscale": [[0.0, "#e8f1e7"], [0.5, "#d89b45"], [1.0, "#a23b2c"]],
+        "zmin": 0.0,
+        "zmax": 100.0,
+        "fmt": ".0f",
     },
     {
         "label": "Soil Health Score",
@@ -44,30 +81,21 @@ LAYER_SPECS: list[dict[str, Any]] = [
         "fmt": ".1f",
     },
     {
-        "label": "Season precip (mm)",
-        "column": "season_precip_mm",
-        "colorbar": "Precip (mm)",
-        "colorscale": [[0.0, "#e7f1f8"], [0.5, "#6aaed6"], [1.0, "#155d8a"]],
-        "zmin": None,
-        "zmax": None,
+        "label": "Observation confidence",
+        "column": "observation_confidence_score",
+        "colorbar": "Confidence 0–100",
+        "colorscale": [[0.0, "#f3ddd5"], [0.5, "#e5c576"], [1.0, "#3d8a63"]],
+        "zmin": 0.0,
+        "zmax": 100.0,
         "fmt": ".0f",
     },
     {
-        "label": "Median slope (%)",
-        "column": "slope_percent_p50",
-        "colorbar": "Slope (%)",
-        "colorscale": [[0.0, "#f4ecdf"], [0.5, "#c79a63"], [1.0, "#6b4423"]],
-        "zmin": None,
-        "zmax": None,
-        "fmt": ".2f",
-    },
-    {
-        "label": "Acreage",
-        "column": "area_acres",
-        "colorbar": "Acres",
-        "colorscale": [[0.0, "#f1ede8"], [0.5, "#a89bb5"], [1.0, "#5e4c73"]],
-        "zmin": None,
-        "zmax": None,
+        "label": "Investigation priority",
+        "column": "investigation_priority_score",
+        "colorbar": "Priority score 0–100",
+        "colorscale": [[0.0, "#e7efe5"], [0.5, "#e4b25c"], [1.0, "#a83c2b"]],
+        "zmin": 0.0,
+        "zmax": 100.0,
         "fmt": ".0f",
     },
 ]
@@ -168,6 +196,17 @@ def build_payload(
         )
         if geometry is None:
             continue
+        confidence = str(row.get("observation_confidence", "n/a") or "n/a")
+        confidence_score = _safe_number(row.get("observation_confidence_score"))
+        if confidence_score is None:
+            confidence_score = {"High": 90.0, "Medium": 65.0, "Low": 35.0}.get(confidence, 50.0)
+        priority = str(row.get("action_priority", "Maintain") or "Maintain")
+        priority_score = {"High": 85.0, "Medium": 55.0, "Maintain": 20.0}.get(priority, 30.0)
+        if str(row.get("potential_production_constraints", "") or "").strip():
+            priority_score += 8.0
+        if bool(row.get("data_verification_flag", False)):
+            priority_score += 4.0
+        priority_score = min(100.0, priority_score)
         payload_fields.append(
             {
                 "id": boundary_id,
@@ -177,9 +216,23 @@ def build_payload(
                 "area_acres": _safe_number(row.get("area_acres")),
                 "crop_purity_pct": _safe_number(row.get("crop_purity_pct")),
                 "peak_ndvi": _safe_number(row.get("peak_ndvi")),
+                "crop_peak_ndvi_dev": _safe_number(row.get("crop_peak_ndvi_dev")),
+                "crop_peak_rank": _safe_number(row.get("crop_peak_rank")),
+                "crop_performance_label": str(row.get("crop_performance_label", "") or ""),
                 "soil_health_score": _safe_number(row.get("soil_health_score")),
                 "season_precip_mm": _safe_number(row.get("season_precip_mm")),
-                "slope_percent_p50": _safe_number(row.get("slope_percent_p50")),
+                "total_aws_inches": _safe_number(row.get("total_aws_inches")),
+                "avg_om_pct": _safe_number(row.get("avg_om_pct")),
+                "within_field_iqr_ndvi": _safe_number(row.get("within_field_iqr_ndvi")),
+                "persistent_low_pct": _safe_number(row.get("persistent_low_pct")),
+                "stress_induced_low_pct": _safe_number(row.get("stress_induced_low_pct")),
+                "observation_confidence": confidence,
+                "observation_confidence_score": confidence_score,
+                "post_peak_decline_per_30d": _safe_number(row.get("post_peak_decline_per_30d")),
+                "canopy_persistence_days": _safe_number(row.get("canopy_persistence_days")),
+                "largest_score_limitation": str(row.get("largest_score_limitation", "") or ""),
+                "action_priority": priority,
+                "investigation_priority_score": priority_score,
                 "geometry": geometry,
             }
         )
@@ -194,6 +247,11 @@ def build_payload(
         ]
         zmin = spec["zmin"]
         zmax = spec["zmax"]
+        if spec.get("symmetric"):
+            max_abs = max((abs(value) for value in valid_values), default=0.05)
+            max_abs = max(max_abs, 0.05)
+            zmin = -max_abs
+            zmax = max_abs
         if zmin is None:
             zmin = min(valid_values) if valid_values else 0.0
         if zmax is None:
@@ -524,6 +582,31 @@ MAP_JS = r"""
     return '';
   }
 
+  function formatSigned(value, digits) {
+    if (value === null || value === undefined || !isFinite(Number(value))) { return '—'; }
+    var number = Number(value);
+    return (number >= 0 ? '+' : '−') + Math.abs(number).toFixed(digits === undefined ? 2 : digits);
+  }
+
+  function selectPath(slug) {
+    state.selected = slug || '';
+    pathRecords.forEach(function (record) {
+      var selected = String(record.field.slug) === String(state.selected);
+      record.path.setAttribute('stroke', selected ? '#ffe08a' : '#ffffff');
+      record.path.setAttribute('stroke-width', selected ? '4.2' : '1.8');
+      if (selected) { record.path.parentNode.appendChild(record.path); }
+    });
+  }
+
+  function applyCropFilter(crop) {
+    state.crop = crop || 'All crops';
+    pathRecords.forEach(function (record) {
+      var visible = state.crop === 'All crops' || String(record.field.crop) === String(state.crop);
+      record.path.style.display = visible ? '' : 'none';
+      record.path.style.pointerEvents = visible ? 'visiblePainted' : 'none';
+    });
+  }
+
   var pathRecords = [];
   payload.fields.forEach(function (field) {
     var path = document.createElementNS(SVG_NS, 'path');
@@ -534,25 +617,50 @@ MAP_JS = r"""
     path.setAttribute('stroke-width', '1.8');
     path.setAttribute('stroke-linejoin', 'round');
     path.setAttribute('data-field-id', field.id);
+    path.setAttribute('data-field-slug', field.slug);
     path.addEventListener('pointerenter', function (event) { showTooltip(event, field); });
     path.addEventListener('pointermove', function (event) {
       if (!drag) { positionTooltip(event); }
     });
     path.addEventListener('pointerleave', hideTooltip);
+    path.addEventListener('click', function (event) {
+      if (drag) { return; }
+      event.stopPropagation();
+      selectPath(field.slug);
+      window.dispatchEvent(new CustomEvent('rc-field-select', {
+        detail: { slug: field.slug, source: 'map' }
+      }));
+    });
     svg.appendChild(path);
     pathRecords.push({ field: field, path: path });
   });
 
+  window.addEventListener('rc-field-select', function (event) {
+    var slug = event && event.detail ? event.detail.slug : '';
+    if (slug) { selectPath(slug); }
+  });
+  window.addEventListener('rc-crop-change', function (event) {
+    applyCropFilter(event && event.detail ? event.detail.crop : 'All crops');
+  });
+
   function showTooltip(event, field) {
     if (drag) { return; }
+    var confidence = field.observation_confidence || 'n/a';
+    var persistent = (field.persistent_low_pct === null || field.persistent_low_pct === undefined)
+      ? 'n/a' : formatValue(field.persistent_low_pct, '.0f') + '%';
     tooltip.innerHTML =
       '<strong>' + escapeHtml(field.slug) + '</strong> · ' + escapeHtml(field.crop) + '<br>' +
       formatValue(field.area_acres, '.0f') + ' acres · ' + escapeHtml(payload.year) + ' CDL purity ' +
       formatValue(field.crop_purity_pct, '.1f') + '%<br>' +
-      'Peak NDVI: ' + formatValue(field.peak_ndvi, '.2f') + '<br>' +
-      'Soil Health Score: ' + formatValue(field.soil_health_score, '.1f') + ' / 100<br>' +
-      'Season precip: ' + formatValue(field.season_precip_mm, '.0f') + ' mm<br>' +
-      'Median slope: ' + formatValue(field.slope_percent_p50, '.2f') + '%';
+      'Peak NDVI: ' + formatValue(field.peak_ndvi, '.2f') +
+      ' (' + formatSigned(field.crop_peak_ndvi_dev, 2) + ' vs crop median)<br>' +
+      'Observation confidence: ' + escapeHtml(confidence) + '<br>' +
+      'Within-field IQR: ' + formatValue(field.within_field_iqr_ndvi, '.2f') +
+      ' · persistent low: ' + persistent + '<br>' +
+      'Soil Health Score: ' + formatValue(field.soil_health_score, '.1f') + ' / 100' +
+      (field.largest_score_limitation ? ' · score limitation: ' + escapeHtml(field.largest_score_limitation) : '') +
+      '<br>AWC: ' + formatValue(field.total_aws_inches, '.1f') + ' in · OM: ' +
+      formatValue(field.avg_om_pct, '.1f') + '%';
     positionTooltip(event);
   }
 

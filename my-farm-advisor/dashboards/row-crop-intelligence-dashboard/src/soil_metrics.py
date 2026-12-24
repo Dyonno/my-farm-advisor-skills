@@ -219,6 +219,11 @@ def compute_soil_health(frame: pd.DataFrame) -> pd.DataFrame:
         output["soil_health_coverage_pct"] = pd.Series(dtype="float64")
         output["limiting_component"] = pd.Series(dtype="object")
         output["limiting_component_score"] = pd.Series(dtype="float64")
+        output["largest_score_limitation"] = pd.Series(dtype="object")
+        output["largest_score_gap_points"] = pd.Series(dtype="float64")
+        output["total_weighted_gap_points"] = pd.Series(dtype="float64")
+        output["second_score_limitation"] = pd.Series(dtype="object")
+        output["second_score_gap_points"] = pd.Series(dtype="float64")
         return output
 
     output = frame.copy()
@@ -229,17 +234,23 @@ def compute_soil_health(frame: pd.DataFrame) -> pd.DataFrame:
         scorer = SCORERS[spec["key"]]
         output[spec["score_column"]] = output[raw_column].map(scorer).astype("float64")
         output[f"{spec['key']}_points"] = output[spec["score_column"]] * spec["weight"]
+        # A weight gap isolates how many score points this component removes from 100.
+        output[f"{spec['key']}_gap_points"] = (
+            (100.0 - output[spec["score_column"]]) * spec["weight"]
+        )
 
     totals: list[float] = []
     coverages: list[float] = []
     limiting_labels: list[str] = []
     limiting_scores: list[float] = []
+    top_gaps: list[float] = []
+    total_gaps: list[float] = []
+    second_labels: list[str] = []
+    second_gaps: list[float] = []
     for _, row in output.iterrows():
         available_weight = 0.0
         weighted_sum = 0.0
-        worst_gap = -1.0
-        worst_label = ""
-        worst_score = float("nan")
+        gaps: list[tuple[float, str, float]] = []
         for spec in COMPONENT_SPECS:
             score = row[spec["score_column"]]
             if pd.isna(score):
@@ -247,24 +258,35 @@ def compute_soil_health(frame: pd.DataFrame) -> pd.DataFrame:
             available_weight += spec["weight"]
             weighted_sum += spec["weight"] * float(score)
             gap = spec["weight"] * (100.0 - float(score))
-            if gap > worst_gap:
-                worst_gap = gap
-                worst_label = spec["label"]
-                worst_score = float(score)
+            gaps.append((gap, spec["label"], float(score)))
+        gaps.sort(key=lambda item: item[0], reverse=True)
         if available_weight <= 0:
             totals.append(float("nan"))
             coverages.append(0.0)
             limiting_labels.append("")
             limiting_scores.append(float("nan"))
+            top_gaps.append(float("nan"))
+            total_gaps.append(float("nan"))
+            second_labels.append("")
+            second_gaps.append(float("nan"))
         else:
             totals.append(weighted_sum / available_weight)
             coverages.append(100.0 * available_weight)
-            limiting_labels.append(worst_label)
-            limiting_scores.append(worst_score)
+            limiting_labels.append(gaps[0][1] if gaps else "")
+            limiting_scores.append(gaps[0][2] if gaps else float("nan"))
+            top_gaps.append(gaps[0][0] if gaps else float("nan"))
+            total_gaps.append(sum(item[0] for item in gaps))
+            second_labels.append(gaps[1][1] if len(gaps) > 1 else "")
+            second_gaps.append(gaps[1][0] if len(gaps) > 1 else float("nan"))
     output["soil_health_score"] = np.round(totals, 2)
     output["soil_health_coverage_pct"] = np.round(coverages, 1)
     output["limiting_component"] = limiting_labels
     output["limiting_component_score"] = np.round(limiting_scores, 1)
+    output["largest_score_limitation"] = limiting_labels
+    output["largest_score_gap_points"] = np.round(top_gaps, 2)
+    output["total_weighted_gap_points"] = np.round(total_gaps, 2)
+    output["second_score_limitation"] = second_labels
+    output["second_score_gap_points"] = np.round(second_gaps, 2)
     return output
 
 

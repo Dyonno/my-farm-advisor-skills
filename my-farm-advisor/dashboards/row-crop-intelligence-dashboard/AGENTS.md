@@ -4,9 +4,10 @@
 
 `dashboards/row-crop-intelligence-dashboard/` owns the reusable grower-level
 Row Crop Intelligence dashboard: one interactive Plotly HTML page covering all
-fields across every discovered farm under a grower for one analysis year, with a
-multi-year weather baseline, soil health scoring, crop history, variable
-importance synthesis, and generated decision support.
+fields across every discovered farm under a grower for one analysis year, with
+a multi-year weather baseline, soil health scoring, crop history, explicit
+H1–H4 hypothesis tests, sensitivity checks, a field-linked timeline and spatial
+explorer, and generated investigation priorities.
 
 ## Safe edit scope
 
@@ -27,27 +28,43 @@ task unless explicitly requested.
   unique.
 - Keep `src/row_crop_dashboard.py` as orchestration. Put path resolution and
   loading in `inputs.py` (`resolve_grower_inputs` aggregates per-farm
-  `DashboardInputs`), score logic in `soil_metrics.py`, NDVI and weather
-  metrics in their modules, narrative/priority/variable-importance text in
-  `narrative.py`, figure builders in `plotting.py`, and the full-bleed SVG field
-  map in `map_panel.py`.
+  `DashboardInputs`), score logic in `soil_metrics.py`, NDVI/canopy and
+  observation-confidence metrics in `ndvi_metrics.py`, spatial persistence in
+  `spatial_metrics.py`, weather metrics in `weather_metrics.py`, sample rules,
+  sensitivity checks, and hypothesis verdicts in `relationships.py`,
+  narrative/priorities/recommendations in `narrative.py`, figure builders in
+  `plotting.py`, browser panels in `timeline_panel.py`,
+  `relationship_panel.py`, `spatial_panel.py`, and `map_panel.py`, and the
+  full-bleed SVG field map in `map_panel.py`.
 - Keep Soil Health Score formulas, weights, and thresholds centralized in
-  `soil_metrics.py`; the HTML, manifest, and docs must reflect the same values.
-- Exclude low-valid NDVI scenes from metrics and plots, and record the exclusion
-  count in the manifest and narrative.
+  `soil_metrics.py`; call the largest weighted gap the **largest soil score
+  limitation** (score accounting), and use **potential production constraint**
+  only where canopy/weather/spatial evidence also aligns.
+- Enforce sample-size guardrails in `relationships.py` and the browser:
+  correlations need `>= 6` complete pairs with leave-one-out and
+  low-confidence-exclusion sensitivity; 4–5 pairs are descriptive only; Corn
+  (n=3) is descriptive only with no correlation or trend line. Do not rank
+  explanatory variables by correlation strength.
+- Suppress post-peak decline and persistence for Low observation-confidence
+  fields at source (`post_peak_metric_status = suppressed_low_confidence`) and
+  exclude them from production-investigation triggers.
 - Generate the HTML as one interactive Plotly file (inline Plotly.js; field
-  overlays and charts work offline, while optional Esri World Imagery basemap
-  tiles load at view time) plus supporting CSVs and a `manifest.json` with
-  per-farm input hashes, methods, coverage, summaries (including variable
-  importance), warnings, limitations, and output hashes.
+  overlays, charts, timeline, relationship and spatial explorers work offline,
+  while optional Esri World Imagery basemap tiles load at view time) plus
+  supporting CSVs and a `manifest.json` with per-farm input hashes, methods,
+  coverage, summaries (including hypotheses, recommendation counts, sensitivity
+  findings, observation-confidence counts, weather profiles), warnings,
+  limitations, output hashes, and command line.
 - Write runtime artifacts under
   `${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/row-crop-intelligence/<grower>/<year>/`.
   Keep generated outputs and raw data out of Git.
 - Keep the narrative generated from computed frames so numbers and claims stay
-  in sync with the tables, including the "What mattered most" variable
-  importance synthesis and its association-not-causation caveat.
+  in sync with the tables, including the four-question executive brief,
+  hypothesis verdicts/caveats, and the association-not-causation caveat.
 - Avoid hard-coded data claims in narrative copy; derive crop counts, field
-  counts, rankings, and anomalies from the inputs.
+  counts, rankings, anomalies, and confidence counts from the inputs. Keep the
+  two-reference weather comparison (full baseline and baseline excluding the
+  target year) and the fixed Apr 1–Oct 31 timeline axis.
 
 ## Read nearby docs first
 
