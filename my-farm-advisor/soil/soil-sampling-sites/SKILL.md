@@ -1,0 +1,139 @@
+---
+name: soil-sampling-sites
+description: >
+  Select 1-5 soil sampling sites per paddock from Sentinel-2 NDVI, barest-earth blue
+  reflectance, soil grids, and optional yield; within-paddock variability sets the count.
+license: MIT
+metadata:
+  author: Boreal Bytes
+  version: "1.2.1"
+  category: geospatial
+  tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
+---
+
+# Soil Sampling Site Selection
+
+_Pick 1-5 defensible soil-test sites **per paddock** from satellite, soil, and yield evidence._
+
+This workflow answers "where and how many soil samples should I take in each paddock?".
+Each paddock is stratified **independently**: its own within-paddock variability drives how
+many sites it gets (1-5, capped by `--max-sites`), and the sites are placed inside that
+paddock. It does not prescribe fertiliser rates or replace a soil test — it builds a
+stratification from the layers you have (NDVI, bare-soil reflectance, soil grids, harvest
+yield) and returns the sites with a written rationale and provenance.
+
+## Start here
+
+- Read [GUIDE.md](GUIDE.md) for the method, data sources, and output schema.
+- Read [AGENTS.md](AGENTS.md) for local edit rules.
+- Read the soil routing table at [../soil-routing.md](../soil-routing.md) and the provider guides
+  ([../australia-soil/GUIDE.md](../australia-soil/GUIDE.md), [../soilgrids-global/GUIDE.md](../soilgrids-global/GUIDE.md))
+  when the working location is outside Australia.
+
+## When to use this workflow
+
+- You have paddock boundaries and need a sampling plan: how many sites per paddock, and where.
+- You want sampling sites justified by NDVI, barest-earth blue reflectance, soil grids, and
+  (if available) yield, repeated identically across paddocks.
+- You want a repeatable stratification map plus provenance for an agronomist or auditor.
+
+## Quick start
+
+```bash
+python src/soil_sampling_sites.py selftest          # offline algorithm check (no network)
+
+python src/soil_sampling_sites.py select \
+  --boundaries farm_paddocks.gpkg \
+  --out "${DATA_PIPELINE_DATA_ROOT}/data-pipeline/soil-sampling-sites/burrandong" \
+  --country AU --farm "Burrandong" \
+  --start 2021-05-01 --end 2025-10-31
+```
+
+Outputs stay outside Git (the `--out` directory); nothing is written into the skill tree.
+
+## Inputs
+
+| Input | Required | Notes |
+|---|---|---|
+| Field boundaries | yes | GeoJSON/GPKG/shapefile polygon layer, any CRS. `field` (or `--name-column`) names paddocks; `field_id` disambiguates duplicate names; `country` drives soil routing. |
+| Yield | no | Raster or vector points/polygons with a numeric yield column (`--yield-file`, `--yield-column`). kg/ha is auto-converted to t/ha. Above the chat attachment limit, ask for a 10 m GeoTIFF, a slim zipped CSV/GPKG (`field_id`, x/y, yield), a download URL, or a workspace path; verify the archive is complete before parsing. |
+| Weights | no | `--weights '{"ndvi":0.35,"barest":0.2,"soil":0.25,"yield":0.2}'` overrides group weights. |
+| Sites per paddock | no | `--max-sites` (default 5) caps the count; `--ha-per-site` (default 30 ha) is the area floor; `--dispersion-target` (default: farm median paddock dispersion) sets the variability target; `--n-sites N` forces a fixed count; `--min-ha-per-site` (default 2 ha interior) caps tiny paddocks; `--k-rule silhouette` restores the legacy rule. |
+
+## Outputs
+
+| File | What it is |
+|---|---|
+| `sites.geojson`, `sites.csv` | Every selected site: paddock, `n_sites_in_paddock`, `site_in_paddock`, stratum share, boundary clearance, per-feature values. |
+| `site_plots.geojson` | `plot_radius_m` circular sampling plots around each site. |
+| `paddock_summary.csv` | One row per paddock: area, interior area, **n_sites**, dispersion before/after, `k_dispersion`, `k_area`, variance explained, silhouette, closest site to boundary. |
+| `k_selection_by_paddock.csv` | Full k diagnostics per paddock (k = 1..max), so every count is auditable. |
+| `map_sites.png` | Feature maps + "sites per paddock" choropleth with the sites. |
+| `features/*.tif` | 10 m feature grids (NDVI metrics, barest blue, BSI, soil, yield). |
+| `report.md` | Per-paddock table, sites table, data sources, caveats, sampling protocol. |
+| `provenance.json` | Sources, scene ids, soil URLs/DOIs, parameters, weights, k rows. |
+| `features.npz` | Feature cache for `--reuse-features` reruns. |
+
+## Method in one paragraph
+
+A 10 m grid in EPSG:3577 is built over the boundaries; each paddock is eroded by
+`headland_m + plot_radius_m` to an interior. Per-pixel NDVI median, p10, p90 and CV come from a
+cloud-masked (SCL) Sentinel-2 L2A growing-season series queried **per year** (May-Oct).
+Barest-earth blue (DEA Sentinel-2 Barest Earth) plus a Bare Soil Index carry the bare-soil
+colour signal; DEA coverage gaps are filled from a Sentinel-2 bottom-quartile-NDVI blue
+composite. Soil comes from SLGA/ASF (AU) or SoilGrids (elsewhere), depth-weighted to 0-10 cm;
+optional yield is resampled to the grid. Features are robustly standardised (median/IQR,
+clipped ±3.5), weighted, and, **for each paddock independently**, clustered with k-means on
+40 m block means for k = 1..`k_cap`. Dispersion is the RMS distance to the cluster centroid in
+weighted z units. k is the smallest value that brings within-stratum dispersion down to the
+dispersion target (default: the farm-median paddock's total dispersion), then floored by area:
+`k = max(k_dispersion, ceil(area_ha / --ha-per-site))`, capped at `--max-sites`. One site per
+stratum is the pixel closest to the stratum centroid in feature space, penalised for local
+heterogeneity, with adaptive spacing (`min(--site-separation-m, 0.7·sqrt(interior_ha·10000/k))`)
+and at least `headland_m + plot_radius_m` from the fence.
+
+## Selection rules worth knowing
+
+- **Count is per paddock and variability-led.** k rises while within-stratum dispersion is above
+  the target, then an area floor guarantees at least one site per `--ha-per-site` (default 30 ha).
+  `n_sites` differs paddock by paddock; `paddock_summary.csv` records dispersion before/after,
+  `k_dispersion`, `k_area`, variance explained and silhouette.
+- **Why not variance-explained/silhouette?** Those are relative tests: a large two-phase paddock
+  can score a high silhouette at k=2 while a small noisy paddock needs k=5 to reach a 45%
+  variance bar — inverting the count. The dispersion rule compares absolute variability on the
+  same scale and the legacy rule is only for continuity (`--k-rule silhouette`).
+- **Gate before delivery.** Check the allocation against paddock size *and* dispersion: if a
+  large, high-dispersion paddock receives fewer sites than a small, low-dispersion one, the k
+  criterion is mis-specified. Reject the run, switch to the dispersion rule, and report the
+  before/after counts rather than defending the model.
+- **Area cap.** k is capped at `floor(interior_ha / --min-ha-per-site)` so a 2 ha interior
+  cannot get 5 sites.
+- **Spacing** inside a paddock is `min(--site-separation-m, 0.7·sqrt(interior_ha·10000/k))`,
+  with a 40 m floor; if no feasible pixel remains the spacing is relaxed and the relaxation is
+  recorded per site in `constraints_relaxed`.
+- Paddocks under `--min-area-ha` (default 5 ha; feedlots, holding pens) get no sites.
+- Gridded soil layers are **model estimates**, not a soil survey. The map stratifies sampling;
+  the lab result is the evidence.
+
+## Data sources (verified live December 2026)
+
+- Sentinel-2 L2A NDVI: Microsoft Planetary Computer STAC (keyless, signed assets), May-Oct per year.
+- Barest Earth: DEA `s2_barest_earth` 10 m COGs on `dea-public-data` (S3, CC-BY-4.0); tile index
+  built once and cached. DEA's STAC web API currently redirects to a tech-alert page, so tile
+  resolution uses the cached S3 index. Tiles can contain nodata bands — those pixels are filled
+  from the Sentinel-2 bare-soil blue composite (flagged in `provenance.json`) and level-matched
+  to the DEA tile's distribution (robust median/IQR affine on overlapping pixels); without the
+  match the fill shows as a visible reflectance seam and biases the strata. An upload into the
+  workspace can be read before it finishes: poll the file size until stable, run `unzip -t` on
+  archives, and never parse an incomplete file.
+- Soil (AU): SLGA/ASF v2 via the keyless CSIRO DAP mirror (`australia-soil`).
+- Soil (other): SoilGrids 250 m (`soilgrids-global`).
+- Yield: user-supplied (no public field-level yield source is invented).
+
+## Validation
+
+- `python src/soil_sampling_sites.py selftest` — synthetic 3-zone field must return k=3, three
+  interior sites spanning the zones.
+- Every site must be inside its paddock, ≥ `headland_m + plot_radius_m` from the boundary, and
+  `sites.csv` must show a per-paddock count consistent with `paddock_summary.csv`.
+- `./scripts/validate.sh` from the repo root covers skill metadata/links and repo hygiene.

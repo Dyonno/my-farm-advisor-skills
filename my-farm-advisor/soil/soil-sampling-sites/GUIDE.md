@@ -1,0 +1,232 @@
+# Soil Sampling Site Selection — Guide
+
+## What problem this solves
+
+A soil test is only as good as the sites it comes from, and a paddock that varies in soil,
+productivity, or yield needs more than one. This workflow selects **1-5 sites per paddock**
+(the count follows that paddock's own measured variability, with an area floor) using Sentinel-2 NDVI, barest-earth
+blue reflectance, modelled soil properties, and — when supplied — harvest yield. It writes down
+why each site and count was chosen so an agronomist can review or change them.
+
+It is a stratification aid for planning: it narrows each paddock to a few defensible locations;
+the lab result remains the evidence.
+
+## Data sources and why they matter
+
+| Layer | Source | Role in the selection |
+|---|---|---|
+| NDVI metrics | Sentinel-2 L2A via Planetary Computer STAC, May-Oct of each year (2021-2025 by default), cloud-masked with SCL | Productivity level (`ndvi_median`), chronic low-performance (`ndvi_p10`), peak biomass (`ndvi_p90`), stability (`ndvi_cv`). |
+| Barest-earth blue | DEA Sentinel-2 Barest Earth (`s2_barest_earth`, 10 m) blue band, plus Bare Soil Index; DEA gaps filled by a Sentinel-2 bare-soil blue composite | Bare-soil colour/iron-oxide and residual organic-matter signal once vegetation is removed. The blue band is short enough to respond to soil colour differences that NDVI misses. |
+| Soil | SLGA/ASF v2 (AU) or SoilGrids 250 m (elsewhere), 0-5 & 5-15 cm slabs weighted to 0-10 cm | Texture (clay, sand), organic carbon, pH(CaCl2), CEC — the modelled soil template for the strata. |
+| Yield | User-supplied raster or vector, kg/ha or t/ha | Within-paddock harvest variation. |
+
+### Barest Earth notes (AU)
+
+- Product: `s3://dea-public-data/bare-earth/summary/s2_barest_earth/<TILE>/s2be-<TILE>.tif`
+  (CC-BY-4.0), 10 m, EPSG:3577, int16 reflectance × 10000, nodata −999. Bands (this product,
+  order per tile metadata): blue, green, red, red_edge_1, red_edge_2, red_edge_3, nir_1, nir_2,
+  swir_2, swir_3.
+- The composite is a per-pixel bare-earth summary over 2017-2020 Sentinel-2; it is static, so
+  it is a soil-template covariate, not a current-season observation.
+- Tile footprints are irregular (roughly 150 × 126 km). The workflow resolves the covering tile
+  from a cached extent index. **Tiles can contain internal nodata bands** (observed: 17% of the
+  Greater Burrandong interior, five paddocks with zero coverage inside a "covering" tile). Those
+  pixels are filled from a Sentinel-2 L2A bare-soil blue composite: the mean blue reflectance
+  over each pixel's bottom-quartile NDVI observations from the same 2021-2025 stack. The fill is
+  recorded in `provenance.json` under `barest.gap_fill` (coverage before/after, filled pixels).
+  `bare_bsi` is left missing (neutral z=0) where the DEA composite has no data.
+- DEA's STAC API (`explorer.dea.ga.gov.au/stac`) currently 301-redirects to a tech-alert page —
+  do not depend on it.
+- Field evidence: farm-level blue medians near 540 raw (0.054 reflectance) on WA sandy
+  wheatbelt soil are plausible (blue > red on iron-poor sand).
+
+## Method
+
+### 1. Grid and masks
+
+- Boundaries are reprojected to EPSG:3577 (Australian Albers, metres).
+- Grid: `--res-m` (default 10 m) snapped to the farm bbox plus padding.
+- `field_idx` rasterises paddocks; `interior` is **each paddock** eroded by
+  `headland_m + plot_radius_m`, so a sampling plot never touches a fence line, track, or dam
+  margin by construction.
+- Paddocks under `--min-area-ha` (default 5 ha) are excluded (feedlots and holding pens dominate
+  small polygons in mixed grazing farms). The count of dropped paddocks is logged.
+
+### 2. NDVI metrics
+
+- STAC search: `sentinel-2-l2a`, bbox, `eo:cloud_cover < --max-cloud` (default 40). The
+  `--start/--end` season is queried **per year** (May-Oct each year for the default WA season);
+  a single multi-year range includes every winter in between. Multiple MGRS tiles on one date
+  are collapsed to the tile with the largest bbox overlap.
+- Per scene: B04/B08 bilinear, SCL nearest, reprojected onto the grid with explicit
+  `src_nodata`/`dst_nodata`; SCL classes 0,1,3,8,9,10,11 are masked out, red and nir must be > 0.
+- Per pixel over the stack: median, p10, p90, CV; pixels with fewer than `--min-obs` (default 5)
+  observations are masked.
+- Scenes are cached as `.npy` under `<out>/cache/ndvi/`; reruns only fetch missing scenes.
+
+### 3. Barest earth + BSI (+ gap fill)
+
+- Read blue, green, red, nir_1, swir_2 from the covering tile, resample to the grid; auto-scale
+  raw int16 by 1e-4 when the median raw value exceeds 5.
+- `barest_blue` = blue reflectance; `bare_bsi = ((swir2 + red) − (nir + blue)) / ((swir2 + red) + (nir + blue))`.
+- If `barest_blue` covers < 98% of the paddock interior (or no DEA tile is available), build the
+  Sentinel-2 bare-soil blue composite (B02 per scene, bottom-quartile NDVI observations, min 3
+  observations) and fill the gaps; DEA values are kept where present. Cached under
+  `<out>/cache/blue/`.
+
+### 4. Soil
+
+- **AU**: `australia_soil.clip_field(..., source="dap")` for CLAY, SAND, CARBON (→ SOC),
+  PHCALCIUMCHLORIDE, CEC at 0-5 cm and 5-15 cm; depth-weighted average
+  `(5·slab0_5 + 5·slab5_15)/10` approximates the standard 0-10 cm sampling depth. Provenance
+  (URL, DOI, license) is saved next to each clip.
+- **Other countries**: `soilgrids_global.clip_bbox(band, "0-5cm", ...)` with `apply_scale` for
+  clay, sand, soc, phh2o, cec. SoilGrids pH is H2O (pH(CaCl2) ≈ pH(H2O) − 0.5..1.0); interpret
+  accordingly, or pass `--soil-source` explicitly.
+- Country routing follows [../soil-routing.md](../soil-routing.md): boundary `country` property,
+  `--country` override, else US per contract with a warning. Never fill across borders.
+
+### 5. Yield (optional)
+
+- Raster: read/reproject onto the grid, masked.
+- Vector: point or polygon layer; polygon values use representative points; points on the same
+  10 m cell are averaged, then nearest-neighbour filled up to 80 m to bridge gaps.
+- Units: median > 2500 is treated as kg/ha and converted to t/ha; otherwise assumed t/ha.
+- Without yield the yield group weight is re-normalised across the remaining groups and the
+  report says so. NDVI p90 is a *productivity proxy*, not yield; do not present it as yield.
+
+### 6. Feature design and weights
+
+- Group weights (default): NDVI 0.35, barest 0.20, soil 0.25, yield 0.20.
+  Within groups: NDVI (0.30 median, 0.30 p10, 0.25 p90, 0.15 CV); barest (0.65 blue, 0.35 BSI);
+  soil equal across clay/sand/soc/ph/cec; yield 1.0.
+- Each feature is robustly standardised **over the whole farm's interior pixels**
+  (`z = (x − median) / IQR`), winsorised to ±3.5, NaN→0, then multiplied by `sqrt(weight)` so
+  squared Euclidean distance equals weighted squared z-distance. Farm-wide standardisation (not
+  per-paddock) preserves the relative size of each feature's within-paddock variation.
+
+### 7. Per-paddock stratification (count = 1..max_sites)
+
+For **every paddock independently**:
+
+1. Select its interior pixels and design rows.
+2. Compute 40 m block means of the design features (`--strata-res-m`); clustering on block means
+   instead of noisy 10 m pixels keeps strata coherent. **All dispersion numbers below are on
+   these block means** so they are comparable.
+3. Fit k-means (scikit-learn, n_init 5-10, seed 42) for k = 1..k_cap, where
+   `k_cap = min(--max-sites, floor(interior_ha / --min-ha-per-site))` (default 5 and 2 ha). The
+   area cap stops a 2 ha interior from receiving 5 sites.
+4. Dispersion of a k-stratum solution = RMS distance from pixels (blocks) to their cluster
+   centroid in weighted z units: `rms_k = sqrt(inertia_k / n_blocks)`.
+5. **Dispersion rule (default, `--k-rule dispersion`).** The target is
+   `--dispersion-target`; by default the farm median of each paddock's k=1 dispersion
+   (`rms_1`, computed on the same block means). `k_dispersion` is the smallest k with
+   `rms_k <= target`. Then the area floor applies:
+   `k = max(k_dispersion, ceil(area_ha / --ha-per-site))`, capped at k_cap.
+   `--ha-per-site` defaults to 30 ha (one site per 30 ha minimum; lower it to sample more).
+6. **Legacy rule (`--k-rule silhouette`).** Highest-silhouette k with silhouette ≥ 0.18 and
+   variance explained ≥ 0.45; else the smallest k within 0.03 of the best silhouette; else 1.
+   Kept only for continuity: these are *relative* tests and can invert the count (a large
+   two-phase paddock scores silhouette at k=2 while a small noisy one needs k=5 to clear the
+   variance bar).
+7. `k_selection_by_paddock.csv` records every k's inertia, variance explained, silhouette,
+   `rms` and the chosen flag, so every count is auditable. `--n-sites N` forces a fixed count
+   per paddock (still area-capped).
+
+**Worked evidence (Greater Burrandong, 2026-12).** Under the legacy rule, Development (109 ha,
+highest dispersion `rms_1` 0.77, k=2 already explained 57% of its variance with the best
+silhouette) received 2 sites, while 9 Mile (21 ha, `rms_1` 0.39, below the farm median) needed
+5 clusters to reach 45% variance and received 5 — the opposite of the ground reality. The
+dispersion rule now gives Development 4 (k_dispersion 4, area floor 4) and 9 Mile 1
+(k_dispersion 1, area floor 1); Gravel Pit (24 ha but `rms_1` 0.61) gets 4 because variability
+lifts it above its area floor of 1.
+
+### 8. Choosing the actual pixel in each stratum
+
+For each stratum within the paddock (ordered by share):
+
+- Candidates = interior pixels in that stratum.
+- Score = squared distance to the stratum centroid in weighted feature space
+  + 0.5 × local heterogeneity (mean over features of |z − 3×3 mean(z)|, median-normalised).
+  The first term keeps the site representative; the second avoids a transition edge.
+- Spacing: `min(--site-separation-m (default 250 m), 0.7 * sqrt(interior_ha * 10000 / k))`,
+  floor 40 m. This spreads sites in large paddocks and stays feasible in small ones.
+- If no pixel satisfies the spacing, it is halved, then ignored; the relaxation is recorded in
+  `constraints_relaxed`. The interior mask already enforces `headland_m + plot_radius_m` from
+  the fence.
+- Site = argmin score. Plot polygon = buffer of `--plot-radius-m` (default 20 m) around the point.
+- `dist_to_boundary_m` is recomputed from the site point to the paddock polygon and written to
+  `sites.csv` as an independent check.
+
+## Output schema
+
+`sites.csv` columns: `site_id, farm, field, field_id, paddock_area_ha, interior_ha,
+n_sites_in_paddock, site_in_paddock, stratum_share_pct, plot_radius_m, dist_to_boundary_m, score,
+constraints_relaxed, lon, lat` plus one column per feature (`ndvi_median`, `ndvi_p10`, `ndvi_p90`,
+`ndvi_cv`, `barest_blue`, `bare_bsi`, `clay`, `sand`, `soc`, `ph`, `cec`, and `yield` when
+supplied). `stratum_share_pct` is the share of that paddock's interior in the site's stratum.
+
+`paddock_summary.csv` columns: `field, field_id, area_ha, interior_ha, n_sites, rms1,
+rms_chosen, k_dispersion, k_area, variance_explained, silhouette, min_site_boundary_dist_m`.
+
+`k_selection_by_paddock.csv` columns: `field, field_id, k, inertia, variance_explained,
+silhouette, rms, chosen`.
+
+`features/*.tif` are float32 GeoTIFFs in EPSG:3577 at the grid resolution; NaN is nodata.
+`provenance.json` holds scene ids, soil URLs/DOIs, tile id, gap-fill stats, weights, k rows, and
+parameters.
+
+## Sanity checks after a run
+
+1. Every site point is inside its paddock polygon and every plot buffer is inside (interior mask).
+2. `sites.csv` group counts per `field_id` equal `n_sites_in_paddock` and `paddock_summary.n_sites`.
+3. `min_site_boundary_dist_m` ≥ `headland_m + plot_radius_m` (allowing 1 m rounding).
+4. Feature values at sites are plausible (NDVI −0.2..0.95; clay+sand ~100%; pH 3-9; reflectance
+   0-1; growing-season median NDVI on a cropped WA paddock typically 0.2-0.5).
+5. `map_sites.png` panels are not blank and the "sites per paddock" legend spans 1-5.
+6. `provenance.json` scene count > 0, soil URLs/DOIs present, gap-fill coverage recorded.
+
+## Gotchas learned in development
+
+- **DEA STAC is gone for now** (`explorer.dea.ga.gov.au/stac` → tech-alert page). Resolve the
+  barest-earth tile from the S3 tile index (`bare-earth/summary/s2_barest_earth/<TILE>/…`), and
+  cache the index; enumerating 544 tile extents from YAML takes a few minutes once.
+- **Tile extents come from YAML `transform` × `shape`**; the y-extent must use the pixel height
+  (`|transform[4]|`), not the origin northing.
+- **A covering tile can still have nodata inside it** — check coverage, not just the extent.
+- **SLGA `clip_field(source="dap")`** returns physical units (no scale); CEC is uint16 with
+  nodata 65535; clip outputs EPSG:4326 and is reprojected to the 3577 grid.
+- **`rasterio.warp.reproject` zero-fills destinations by default** — always pass `src_nodata`
+  and `dst_nodata` (the helper here uses −9999 internally and converts to NaN).
+- **SCL is 20 m, B04/B08 are 10 m** — reproject all three onto the target grid before computing
+  NDVI so band grids line up.
+- **A multi-year `datetime=a/b` STAC range is continuous** — it includes every winter between
+  a and b. Query the growing season per year (the helper `_season_windows` does this); the
+  symptom of getting it wrong is summer fallow scenes (NDVI ~0.1) dragging medians down.
+- **Yield monitor points are not a grid** — aggregate to cells and fill gaps explicitly; keep
+  the fill distance visible in provenance.
+- **Relative variance/silhouette targets invert the count** — variance explained and silhouette
+  are measured against the paddock's own total, so a large two-phase paddock can look "solved"
+  at k=2 while a small noisy paddock is pushed to k=5 to reach 45%. Use the absolute dispersion
+  target (default) and treat silhouette as diagnostic only. The self-test pins both rules.
+- **Dispersion must be measured on the same support as the clustering** — pixel-level RMS and
+  40 m block-mean RMS differ by ~20%; mixing them makes the target and `rms_k` inconsistent.
+  Pass 1 of the run computes `rms_1` on block means, the same Xb used for k-means.
+- **Do not delete the cache dir mid-run**: NDVI `.npy` files and the barest-earth tile index are
+  the resumable state.
+
+## Runtime
+
+Typical WA wheatbelt farm (~2,000 ha, 40 paddocks) at 10 m:
+- 99 May-Oct Sentinel-2 dates × 3 bands: ~3-5 min on first run (network-bound), cached after.
+- Barest-earth tile index (first run only): ~2-3 min for 544 tile headers.
+- S2 bare-soil blue gap fill: ~2-4 min (99 B02 reads + per-pixel bottom-quartile composite).
+- SLGA clips: ~10 s per property/depth (10 clips).
+- Per-paddock k-means + site pick: ~1-2 min for 40 paddocks.
+- Maps + report: seconds.
+
+## Files
+
+- `src/soil_sampling_sites.py` — the CLI/module (fetch, design, per-paddock selection, outputs, selftest).
+- `examples/README.md` — example invocation and expected artifacts.
+- `../../scripts/validate.sh` — repo validator.

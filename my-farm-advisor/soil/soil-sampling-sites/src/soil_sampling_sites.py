@@ -1,0 +1,1913 @@
+#!/usr/bin/env python3
+"""Soil sampling site selection from fused satellite, soil, and yield evidence.
+
+Given field boundaries, this module:
+
+1. builds a field grid (EPSG:3577 Australian Albers, default 10 m);
+2. derives per-pixel NDVI productivity/stability metrics from a Sentinel-2 L2A
+   growing-season time series (Planetary Computer STAC, cloud-masked via SCL);
+3. reads a bare-earth blue-band covariate — the DEA Sentinel-2 Barest Earth
+   composite when its tile is resolvable, otherwise a per-pixel bare-soil
+   composite from the same L2A stack — and a bare-soil index (BSI);
+4. loads soil property rasters from SLGA/ASF (Australia, keyless CSIRO DAP
+   mirror) or SoilGrids 250 m, depth-weighted to root-zone-style 0-10 cm;
+5. optionally ingests harvest yield (raster or vector points/polygons);
+6. standardises, weights, and k-means stratifies the within-farm feature space
+   (k chosen from the data, capped at --max-sites, default 5);
+7. repeats stratification per paddock (k sites = 1..max_sites, driven by that
+   paddock's variability) and picks one representative, spatially feasible
+   coring site per stratum inside the paddock, then writes
+   GeoJSON/CSV/GeoTIFF/PNG/report outputs with provenance.
+
+Each paddock is stratified independently: its own within-paddock variability
+drives how many sites it receives (1..--max-sites), and the sites are chosen
+inside that paddock.
+
+The selection is a stratification aid, not a substitute for a soil test.
+Run ``python soil_sampling_sites.py selftest`` for an offline algorithm test
+(synthetic fixture, no external data).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+import warnings
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Iterable
+
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+import rasterio
+import rasterio.features
+import rasterio.warp
+from rasterio.enums import Resampling
+from rasterio.transform import Affine, from_origin
+from rasterio.windows import Window, from_bounds
+from scipy import ndimage
+from scipy.spatial import cKDTree
+from shapely.geometry import Point
+
+GRID_CRS = "EPSG:3577"  # Australian Albers Equal Area, metres
+PC_STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
+DEA_S3 = "https://dea-public-data.s3.ap-southeast-2.amazonaws.com/"
+DEA_BAREST_PREFIX = "bare-earth/summary/s2_barest_earth/"
+DEA_BAREST_INDEX_KEY = "soil-sampling-sites/barest_earth_tiles.json"
+
+# Sentinel-2 L2A scene classification: 0 no-data, 1 saturated, 3 cloud shadow,
+# 8/9 cloud, 10 cirrus, 11 snow are unusable. 2 dark, 4 veg, 5 bare, 6 water,
+# 7 unclassified are usable.
+SCL_BAD = frozenset({0, 1, 3, 8, 9, 10, 11})
+
+# Feature groups and their internal (within-group) weights. Group weights are
+# re-normalised over the groups that actually have data for a run.
+FEATURE_GROUPS: dict[str, dict[str, float]] = {
+    "ndvi": {"ndvi_median": 0.30, "ndvi_p10": 0.30, "ndvi_p90": 0.25, "ndvi_cv": 0.15},
+    "barest": {"barest_blue": 0.65, "bare_bsi": 0.35},
+    "soil": {"clay": 0.20, "sand": 0.20, "soc": 0.20, "ph": 0.20, "cec": 0.20},
+    "yield": {"yield": 1.0},
+}
+DEFAULT_GROUP_WEIGHTS = {"ndvi": 0.35, "barest": 0.20, "soil": 0.25, "yield": 0.20}
+
+SLGA_PROPS = {
+    "CLAY": "clay",
+    "SAND": "sand",
+    "CARBON": "soc",
+    "PHCALCIUMCHLORIDE": "ph",
+    "CEC": "cec",
+}
+SOILGRIDS_BANDS = {
+    "clay": ("clay", "0-5cm"),
+    "sand": ("sand", "0-5cm"),
+    "soc": ("soc", "0-5cm"),
+    "ph": ("phh2o", "0-5cm"),
+    "cec": ("cec", "0-5cm"),
+}
+
+
+def utcnow() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+# --------------------------------------------------------------------------- #
+# Grid and raster helpers
+# --------------------------------------------------------------------------- #
+@dataclass
+class Grid:
+    transform: Affine
+    width: int
+    height: int
+    crs: str = GRID_CRS
+    res: float = 10.0
+
+    @property
+    def bounds(self) -> tuple[float, float, float, float]:
+        left = self.transform.c
+        top = self.transform.f
+        return (left, top - self.height * self.res, left + self.width * self.res, top)
+
+    def shape(self) -> tuple[int, int]:
+        return self.height, self.width
+
+    def xy(self, row: int, col: int) -> tuple[float, float]:
+        x = self.transform.c + (col + 0.5) * self.res
+        y = self.transform.f - (row + 0.5) * self.res
+        return float(x), float(y)
+
+    def rc(self, x: float, y: float) -> tuple[int, int]:
+        col = int(math.floor((x - self.transform.c) / self.res))
+        row = int(math.floor((self.transform.f - y) / self.res))
+        return row, col
+
+
+def make_grid(gdf: gpd.GeoDataFrame, res_m: float = 10.0, pad_m: float = 80.0) -> Grid:
+    """Build a snapped grid over the boundaries in EPSG:3577."""
+    g = gdf.to_crs(GRID_CRS)
+    minx, miny, maxx, maxy = g.total_bounds
+    minx -= pad_m
+    maxy += pad_m
+    maxx += pad_m
+    miny -= pad_m
+    left = math.floor(minx / res_m) * res_m
+    bottom = math.floor(miny / res_m) * res_m
+    right = math.ceil(maxx / res_m) * res_m
+    top = math.ceil(maxy / res_m) * res_m
+    width = int(round((right - left) / res_m))
+    height = int(round((top - bottom) / res_m))
+    return Grid(from_origin(left, top, res_m, res_m), width, height, GRID_CRS, res_m)
+
+
+def _resampling(name: str) -> Resampling:
+    return {"nearest": Resampling.nearest, "bilinear": Resampling.bilinear, "average": Resampling.average}.get(
+        name, Resampling.bilinear
+    )
+
+
+def reproject_float(
+    arr: np.ndarray,
+    src_transform: Affine,
+    src_crs: Any,
+    grid: Grid,
+    resampling: str = "bilinear",
+    nodata: float = -9999.0,
+) -> np.ndarray:
+    """Reproject a float array into the grid, preserving nodata explicitly."""
+    dst = np.full((grid.height, grid.width), nodata, dtype="float32")
+    rasterio.warp.reproject(
+        source=arr.astype("float32"),
+        destination=dst,
+        src_transform=src_transform,
+        src_crs=src_crs,
+        dst_transform=grid.transform,
+        dst_crs=grid.crs,
+        src_nodata=nodata,
+        dst_nodata=nodata,
+        resampling=_resampling(resampling),
+        init_dest_nodata=True,
+    )
+    out = dst.astype("float32")
+    out[out == nodata] = np.nan
+    return out
+
+
+def read_band_to_grid(
+    url: str | Path,
+    grid: Grid,
+    band: int = 1,
+    resampling: str = "bilinear",
+    nodata: float = -9999.0,
+) -> np.ndarray:
+    """Read the window of a (possibly remote COG) raster covering the grid,
+    reproject it into the grid, and return float32 with NaN nodata."""
+    with rasterio.open(url) as src:
+        if src.crs is None:
+            raise ValueError(f"raster has no CRS: {url}")
+        b = rasterio.warp.transform_bounds(grid.crs, src.crs, *grid.bounds, densify_pts=11)
+        win = from_bounds(*b, transform=src.transform)
+        col0 = max(0, int(math.floor(win.col_off)))
+        row0 = max(0, int(math.floor(win.row_off)))
+        col1 = min(src.width, int(math.ceil(win.col_off + win.width)))
+        row1 = min(src.height, int(math.ceil(win.row_off + win.height)))
+        if col1 <= col0 or row1 <= row0:
+            raise ValueError(f"grid window does not overlap raster: {url}")
+        win = Window(col0, row0, col1 - col0, row1 - row0)
+        data = src.read(band, window=win, masked=True)
+        arr = data.astype("float32").filled(np.nan)
+        arr[~np.isfinite(arr)] = nodata
+        src_transform = src.window_transform(win)
+        src_crs = src.crs
+    return reproject_float(arr, src_transform, src_crs, grid, resampling=resampling, nodata=nodata)
+
+
+def rasterize_fields(gdf: gpd.GeoDataFrame, grid: Grid, name_col: str = "field") -> tuple[np.ndarray, list[str]]:
+    shapes = [(geom, i + 1) for i, geom in enumerate(gdf.geometry)]
+    idx = rasterio.features.rasterize(
+        shapes,
+        out_shape=(grid.height, grid.width),
+        transform=grid.transform,
+        fill=0,
+        dtype="int32",
+        all_touched=False,
+    )
+    names = [str(v) for v in gdf[name_col].tolist()] if name_col in gdf.columns else [f"field_{i+1}" for i in range(len(gdf))]
+    return idx, names
+
+
+def rasterize_eroded(gdf: gpd.GeoDataFrame, grid: Grid, erosion_m: float) -> np.ndarray:
+    shapes = []
+    for i, geom in enumerate(gdf.geometry):
+        try:
+            shrunk = geom.buffer(-abs(erosion_m))
+        except Exception:
+            shrunk = geom.buffer(0)
+        if shrunk.is_empty:
+            continue
+        shapes.append((shrunk, i + 1))
+    if not shapes:
+        return np.zeros((grid.height, grid.width), dtype="int32")
+    return rasterio.features.rasterize(
+        shapes,
+        out_shape=(grid.height, grid.width),
+        transform=grid.transform,
+        fill=0,
+        dtype="int32",
+        all_touched=False,
+    )
+
+
+def write_geotiff(path: Path, arr: np.ndarray, grid: Grid) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    profile = {
+        "driver": "GTiff",
+        "height": grid.height,
+        "width": grid.width,
+        "count": 1,
+        "dtype": "float32",
+        "crs": grid.crs,
+        "transform": grid.transform,
+        "nodata": np.nan,
+        "compress": "deflate",
+        "tiled": True,
+        "blockxsize": 256,
+        "blockysize": 256,
+    }
+    with rasterio.open(path, "w", **profile) as dst:
+        dst.write(arr.astype("float32"), 1)
+
+
+# --------------------------------------------------------------------------- #
+# Sentinel-2 NDVI time series (Planetary Computer STAC)
+# --------------------------------------------------------------------------- #
+def _overlap_frac(item_bbox: list[float], bbox: list[float]) -> float:
+    x0 = max(item_bbox[0], bbox[0])
+    y0 = max(item_bbox[1], bbox[1])
+    x1 = min(item_bbox[2], bbox[2])
+    y1 = min(item_bbox[3], bbox[3])
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    inter = (x1 - x0) * (y1 - y0)
+    area = max(1e-12, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
+    return inter / area
+
+
+def _season_windows(start: str, end: str) -> list[tuple[str, str]]:
+    """Split a multi-year season into one window per year.
+
+    A query for "2021-05-01/2025-10-31" is one continuous range and therefore
+    includes every winter in between; the growing-season request must be applied
+    per year. Handles seasons that wrap across the calendar year (start month >
+    end month), e.g. 2023-10-01/2024-03-31.
+    """
+    s = datetime.strptime(start[:10], "%Y-%m-%d")
+    e = datetime.strptime(end[:10], "%Y-%m-%d")
+    windows: list[tuple[str, str]] = []
+    y = s.year
+    while y <= e.year:
+        ws = s.replace(year=y)
+        if (s.month, s.day) <= (e.month, e.day):
+            we = e.replace(year=y)
+        else:
+            we = e.replace(year=y + 1)
+        if ws <= e and we >= s:
+            windows.append((ws.strftime("%Y-%m-%d"), min(we, e).strftime("%Y-%m-%d")))
+        y += 1
+    return windows
+
+
+def search_s2_items(
+    bbox: list[float],
+    start: str,
+    end: str,
+    max_cloud: float = 40.0,
+    log_fn=log,
+) -> list[Any]:
+    import planetary_computer
+    import pystac_client
+
+    cat = pystac_client.Client.open(PC_STAC_URL, modifier=planetary_computer.sign_inplace)
+    items: list[Any] = []
+    for ws, we in _season_windows(start, end):
+        search = cat.search(
+            collections=["sentinel-2-l2a"],
+            bbox=bbox,
+            datetime=f"{ws}/{we}",
+            query={"eo:cloud_cover": {"lt": max_cloud}},
+            limit=500,
+        )
+        items.extend(search.items())
+    # guard against duplicate items from overlapping per-year windows
+    seen: set[str] = set()
+    items = [it for it in items if not (it.id in seen or seen.add(it.id))]
+    by_date: dict[str, list[Any]] = {}
+    for it in items:
+        day = it.datetime.strftime("%Y-%m-%d")
+        by_date.setdefault(day, []).append(it)
+    chosen = []
+    for day in sorted(by_date):
+        group = sorted(
+            by_date[day],
+            key=lambda it: (-_overlap_frac(list(it.bbox), bbox), it.properties.get("eo:cloud_cover", 100.0)),
+        )
+        chosen.append(group[0])
+    log_fn(f"STAC: {len(items)} scenes, {len(chosen)} unique dates after per-date selection")
+    return chosen
+
+
+def _scene_ndvi_to_grid(item: Any, grid: Grid, cache_dir: Path) -> np.ndarray:
+    """Read red/nir/SCL for one scene, mask clouds, return NDVI on the grid."""
+    red = read_band_to_grid(item.assets["B04"].href, grid, 1, "bilinear")
+    nir = read_band_to_grid(item.assets["B08"].href, grid, 1, "bilinear")
+    scl = read_band_to_grid(item.assets["SCL"].href, grid, 1, "nearest")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ndvi = (nir - red) / (nir + red)
+    scl_round = np.rint(scl)
+    good_scl = np.zeros_like(ndvi, dtype=bool)
+    for k in range(0, 12):
+        if k not in SCL_BAD:
+            good_scl |= scl_round == k
+    valid = good_scl & np.isfinite(ndvi) & (red > 0) & (nir > 0)
+    ndvi = np.where(valid, ndvi, np.nan).astype("float32")
+    return ndvi
+
+
+def fetch_ndvi_metrics(
+    grid: Grid,
+    bbox_wgs84: list[float],
+    start: str,
+    end: str,
+    cache_dir: Path,
+    *,
+    max_cloud: float = 40.0,
+    max_scenes: int = 400,
+    threads: int = 8,
+    min_obs: int = 5,
+    log_fn=log,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Fetch a cloud-masked NDVI time series and compute per-pixel metrics."""
+    ndvi_dir = cache_dir / "ndvi"
+    ndvi_dir.mkdir(parents=True, exist_ok=True)
+    items = search_s2_items(bbox_wgs84, start, end, max_cloud=max_cloud, log_fn=log_fn)[:max_scenes]
+    if not items:
+        raise RuntimeError("no Sentinel-2 scenes matched the query")
+
+    manifest_path = ndvi_dir / "manifest.json"
+    manifest: dict[str, Any] = {}
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except Exception:
+            manifest = {}
+
+    def work(it: Any) -> dict[str, Any]:
+        key = it.id
+        npy = ndvi_dir / f"{key}.npy"
+        entry = manifest.get(key)
+        if npy.exists() and entry is not None:
+            return entry
+        try:
+            arr = _scene_ndvi_to_grid(it, grid, cache_dir)
+            np.save(npy, arr.astype("float16"))
+            entry = {
+                "id": key,
+                "date": it.datetime.strftime("%Y-%m-%d"),
+                "cloud": float(it.properties.get("eo:cloud_cover", np.nan)),
+                "tile": it.properties.get("s2:mgrs_tile"),
+                "valid_frac": float(np.isfinite(arr).mean()),
+            }
+        except Exception as exc:  # keep the run alive, record the failed scene
+            entry = {"id": key, "date": it.datetime.strftime("%Y-%m-%d"), "error": str(exc)[:300]}
+        return entry
+
+    results: list[dict[str, Any]] = []
+    done = 0
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        for entry in pool.map(work, items):
+            results.append(entry)
+            done += 1
+            if done % 25 == 0 or done == len(items):
+                log_fn(f"  NDVI scenes {done}/{len(items)}")
+    for r in results:
+        manifest[r["id"]] = r
+    manifest_path.write_text(json.dumps(manifest, indent=1))
+
+    ok = [r for r in results if "error" not in r and (ndvi_dir / f"{r['id']}.npy").exists()]
+    if not ok:
+        raise RuntimeError("all Sentinel-2 scenes failed to read")
+    ok.sort(key=lambda r: r["date"])
+
+    stack_path = ndvi_dir / "ndvi_stack.dat"
+    mm = np.memmap(stack_path, dtype="float16", mode="w+", shape=(len(ok), grid.height, grid.width))
+    for i, r in enumerate(ok):
+        mm[i] = np.load(ndvi_dir / f"{r['id']}.npy")
+
+    med = np.full(grid.shape(), np.nan, dtype="float32")
+    p10 = np.full(grid.shape(), np.nan, dtype="float32")
+    p90 = np.full(grid.shape(), np.nan, dtype="float32")
+    cv = np.full(grid.shape(), np.nan, dtype="float32")
+    cnt = np.zeros(grid.shape(), dtype="int16")
+    chunk = 96
+    for r0 in range(0, grid.height, chunk):
+        r1 = min(grid.height, r0 + chunk)
+        sub = np.asarray(mm[:, r0:r1, :], dtype="float32")
+        n = np.isfinite(sub).sum(axis=0)
+        srt = np.sort(sub, axis=0)  # NaN sorts to the end
+
+        def _q(q: float) -> np.ndarray:
+            idx = np.clip(np.rint(q * np.maximum(n - 1, 0)).astype(np.int64), 0, sub.shape[0] - 1)
+            vals = np.take_along_axis(srt, idx[None, :, :], axis=0)[0]
+            return np.where(n > 0, vals, np.nan).astype("float32")
+
+        median = _q(0.5)
+        p10c = _q(0.1)
+        p90c = _q(0.9)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mean = np.nansum(sub, axis=0) / np.maximum(n, 1)
+            var = np.nansum(sub * sub, axis=0) / np.maximum(n, 1) - mean * mean
+            std = np.sqrt(np.maximum(var, 0))
+            cvc = std / median
+        med[r0:r1] = median
+        p10[r0:r1] = p10c
+        p90[r0:r1] = p90c
+        cv[r0:r1] = cvc
+        cnt[r0:r1] = n
+    thin = cnt < min_obs
+    for a in (med, p10, p90, cv):
+        a[thin] = np.nan
+    del mm
+
+    features = {"ndvi_median": med, "ndvi_p10": p10, "ndvi_p90": p90, "ndvi_cv": cv}
+    meta = {
+        "source": "Sentinel-2 L2A via Microsoft Planetary Computer STAC",
+        "stac_url": PC_STAC_URL,
+        "start": start,
+        "end": end,
+        "max_cloud": max_cloud,
+        "scene_count": len(ok),
+        "failed_scene_count": len(results) - len(ok),
+        "scene_ids": [r["id"] for r in ok],
+        "scene_dates": [r["date"] for r in ok],
+        "min_observations": min_obs,
+        "mask": "SCL classes 0,1,3,8,9,10,11 excluded; red/nir must be > 0",
+        "metrics": ["ndvi_median", "ndvi_p10", "ndvi_p90", "ndvi_cv"],
+        "observation_count_min": int(cnt.min()),
+        "observation_count_median": float(np.median(cnt)),
+    }
+    return features, meta
+
+
+# --------------------------------------------------------------------------- #
+# Barest Earth (DEA Sentinel-2 Barest Earth, 10 m)
+# --------------------------------------------------------------------------- #
+def _build_barest_index(cache_dir: Path, threads: int = 8, log_fn=log) -> list[dict[str, Any]]:
+    """List every s2_barest_earth tile and index its real extent from YAML."""
+    import urllib.parse
+    import urllib.request
+
+    def get(url: str) -> str:
+        req = urllib.request.Request(url, headers={"User-Agent": "mfa-soil-sampling/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.read().decode("utf-8", "replace")
+
+    keys: list[str] = []
+    token = None
+    while True:
+        url = DEA_S3 + "?list-type=2&prefix=" + DEA_BAREST_PREFIX + "&max-keys=1000"
+        if token:
+            url += "&continuation-token=" + urllib.parse.quote(token, safe="")
+        xml = get(url)
+        keys += re.findall(r"<Key>([^<]+)</Key>", xml)
+        m = re.search(r"<NextContinuationToken>([^<]+)</NextContinuationToken>", xml)
+        if not m:
+            break
+        token = m.group(1)
+    ymls = [k for k in keys if k.endswith(".yaml")]
+    log_fn(f"Barest Earth: indexing {len(ymls)} tiles (first run, cached afterwards)")
+
+    def head(k: str) -> dict[str, Any] | None:
+        for _ in range(3):
+            try:
+                t = get(DEA_S3 + k)
+                tr = [float(v) for v in re.search(r"transform: \[([^\]]+)\]", t).group(1).split(",")]
+                sh = [int(v) for v in re.search(r"shape: \[([^\]]+)\]", t).group(1).split(",")]
+                return {
+                    "key": k,
+                    "x0": tr[2],
+                    "y0": tr[5],
+                    "w": sh[1] * abs(tr[0]),
+                    "h": sh[0] * abs(tr[4]),
+                }
+            except Exception:
+                continue
+        return None
+
+    out = []
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        for r in pool.map(head, ymls):
+            if r:
+                out.append(r)
+    cache = cache_dir / "barest_earth_tiles.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(out, indent=1))
+    return out
+
+
+def _load_barest_index(cache_dir: Path, log_fn=log) -> list[dict[str, Any]]:
+    for p in [cache_dir / "barest_earth_tiles.json", Path.home() / ".cache" / "mfa" / "soil-sampling-sites" / "barest_earth_tiles.json"]:
+        if p.exists():
+            try:
+                return json.loads(p.read_text())
+            except Exception:
+                pass
+    return _build_barest_index(cache_dir, log_fn=log_fn)
+
+
+def _barest_yaml_bands(cache_dir: Path, tile_yaml_key: str) -> dict[str, int]:
+    """Map measurement name -> band index from a tile's odc-metadata YAML."""
+    ydir = cache_dir / "barest_earth_yaml"
+    ydir.mkdir(parents=True, exist_ok=True)
+    p = ydir / Path(tile_yaml_key).name
+    if not p.exists():
+        import urllib.request
+
+        req = urllib.request.Request(DEA_S3 + tile_yaml_key, headers={"User-Agent": "mfa-soil-sampling/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            p.write_text(r.read().decode("utf-8", "replace"))
+    text = p.read_text()
+    out: dict[str, int] = {}
+    for name, band in re.findall(r"^\s*(s2be_[a-z0-9_]+):\s*\n\s+path:.*\n\s+band:\s*(\d+)", text, flags=re.M):
+        out[name] = int(band)
+    return out
+
+
+def fetch_barest_earth(
+    grid: Grid,
+    cache_dir: Path,
+    *,
+    source: str = "auto",
+    log_fn=log,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Fetch barest-earth blue (and BSI) on the grid.
+
+    source: "auto" tries the DEA S2 Barest Earth composite then falls back to
+    "none" (caller may build the S2 bare-soil composite). "dea" requires the
+    DEA composite. "none" returns empty feature dict.
+    """
+    if source == "none":
+        return {}, {"source": "none"}
+    index = _load_barest_index(cache_dir, log_fn=log_fn)
+    left, bottom, right, top = grid.bounds
+    hits = [
+        t
+        for t in index
+        if t["x0"] <= left
+        and right <= t["x0"] + t["w"]
+        and t["y0"] - t["h"] <= bottom
+        and top <= t["y0"]
+    ]
+    if not hits:
+        if source == "dea":
+            raise RuntimeError("no single DEA barest-earth tile covers the grid; use --barest-earth auto")
+        log_fn("Barest Earth: no tile fully covers the grid — falling back to Sentinel-2 bare-soil composite")
+        return {}, {"source": "unavailable_no_tile_cover"}
+    tile = sorted(hits, key=lambda t: t["w"] * t["h"])[0]
+    yaml_key = tile["key"]
+    bands = _barest_yaml_bands(cache_dir, yaml_key)
+    needed = {
+        "blue": "s2be_blue",
+        "red": "s2be_red",
+        "nir": "s2be_nir_1",
+        "swir2": "s2be_swir_2",
+        "green": "s2be_green",
+    }
+    missing = [v for v in needed.values() if v not in bands]
+    if missing:
+        if source == "dea":
+            raise RuntimeError(f"barest-earth tile is missing measurements: {missing}")
+        return {}, {"source": "unavailable_missing_bands", "missing": missing}
+    tif = yaml_key.replace(".odc-metadata.yaml", ".tif")
+    url = DEA_S3 + tif
+    raw: dict[str, np.ndarray] = {}
+    for name, meas in needed.items():
+        raw[name] = read_band_to_grid(url, grid, bands[meas], "bilinear")
+    # Auto-scale: DEA S2 bare-earth stores reflectance * 10000 as int16.
+    sample = np.concatenate([a[np.isfinite(a)].ravel()[::200] for a in raw.values()])
+    scale = 1.0 / 10000.0 if sample.size and np.nanmedian(sample) > 5 else 1.0
+    for k in raw:
+        raw[k] = raw[k] * scale
+    blue, red, nir, swir2 = raw["blue"], raw["red"], raw["nir"], raw["swir2"]
+    denom = (swir2 + red) + (nir + blue)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        bsi = ((swir2 + red) - (nir + blue)) / denom
+    bsi = np.where(np.isfinite(bsi) & (denom > 0), bsi, np.nan).astype("float32")
+    features = {"barest_blue": blue.astype("float32"), "bare_bsi": bsi}
+    meta = {
+        "source": "DEA Sentinel-2 Barest Earth (bare-earth/summary/s2_barest_earth, CC-BY-4.0)",
+        "tile": Path(tif).name,
+        "tile_yaml": yaml_key,
+        "url": url,
+        "reflectance_scale": "raw int16 * 1e-4",
+        "bands": {k: bands[v] for k, v in needed.items()},
+        "features": ["barest_blue", "bare_bsi"],
+        "note": "Barest Earth is a per-pixel bare-soil composite; blue reflectance carries soil colour / iron-oxide and organic-matter signal once vegetation is removed. BSI uses the same composite (swir_2, red, nir_1, blue).",
+    }
+    return features, meta
+
+
+def fetch_s2_bare_blue(
+    grid: Grid,
+    bbox_wgs84: list[float],
+    start: str,
+    end: str,
+    cache_dir: Path,
+    *,
+    max_cloud: float = 40.0,
+    threads: int = 8,
+    log_fn=log,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Sentinel-2 L2A bare-soil blue composite (gap filler / no-DEA fallback).
+
+    For each pixel, takes the mean blue-band reflectance over the observations
+    whose NDVI falls in that pixel's bottom quartile - a barest-earth analogue
+    from the same 2021-2025 growing-season stack used for the NDVI metrics.
+    """
+    ndvi_dir = cache_dir / "ndvi"
+    blue_dir = cache_dir / "blue"
+    blue_dir.mkdir(parents=True, exist_ok=True)
+    items = search_s2_items(bbox_wgs84, start, end, max_cloud=max_cloud, log_fn=lambda m: None)
+    ids = [it for it in items if (ndvi_dir / f"{it.id}.npy").exists()]
+    if not ids:
+        raise RuntimeError("no cached NDVI scenes available for the Sentinel-2 bare-soil composite")
+
+    def work(it: Any) -> None:
+        p = blue_dir / f"{it.id}.npy"
+        if p.exists():
+            return
+        try:
+            b = read_band_to_grid(it.assets["B02"].href, grid, 1, "bilinear")
+            b = np.where(np.isfinite(b) & (b > 0), b / 10000.0, np.nan).astype("float16")
+            np.save(p, b)
+        except Exception:
+            pass
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        for _ in pool.map(work, ids):
+            done += 1
+            if done % 25 == 0 or done == len(ids):
+                log_fn(f"  bare-soil blue scenes {done}/{len(ids)}")
+    used = [it for it in ids if (blue_dir / f"{it.id}.npy").exists()]
+    if not used:
+        raise RuntimeError("blue band reads failed for every scene")
+    n = len(used)
+    nd = np.memmap(cache_dir / "ndvi" / "ndvi_stack_fill.dat", dtype="float16", mode="w+", shape=(n, grid.height, grid.width))
+    bl = np.memmap(cache_dir / "ndvi" / "blue_stack_fill.dat", dtype="float16", mode="w+", shape=(n, grid.height, grid.width))
+    for i, it in enumerate(used):
+        nd[i] = np.load(ndvi_dir / f"{it.id}.npy")
+        bl[i] = np.load(blue_dir / f"{it.id}.npy")
+    out = np.full(grid.shape(), np.nan, dtype="float32")
+    chunk = 64
+    for r0 in range(0, grid.height, chunk):
+        r1 = min(grid.height, r0 + chunk)
+        nd_c = np.asarray(nd[:, r0:r1, :], dtype="float32")
+        bl_c = np.asarray(bl[:, r0:r1, :], dtype="float32")
+        valid = np.isfinite(nd_c) & np.isfinite(bl_c)
+        nv = valid.sum(axis=0)
+        ndv = np.where(valid, nd_c, np.nan)
+        srt = np.sort(ndv, axis=0)  # NaN sorts to the end
+        idx = np.clip(np.floor(0.25 * np.maximum(nv - 1, 0)).astype(np.int64), 0, nd_c.shape[0] - 1)
+        thr = np.take_along_axis(srt, idx[None, :, :], axis=0)[0]
+        sel = valid & (nd_c <= thr[None, :, :])
+        cnt = sel.sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            res = np.where(sel, bl_c, 0.0).sum(axis=0) / np.maximum(cnt, 1)
+        res[(nv < 3) | (cnt == 0)] = np.nan
+        out[r0:r1] = res
+    del nd, bl
+    meta = {
+        "source": "Sentinel-2 L2A bare-soil blue composite (bottom-quartile NDVI observations, 2021-2025)",
+        "scenes": n,
+        "min_observations": 3,
+    }
+    return out, meta
+
+
+# --------------------------------------------------------------------------- #
+# Soil (SLGA/ASF for AU, SoilGrids fallback)
+# --------------------------------------------------------------------------- #
+def _soil_module_path(subdir: str) -> Path:
+    return Path(__file__).resolve().parents[2] / subdir / "src"
+
+
+def fetch_slga(
+    grid: Grid,
+    bbox_wgs84: tuple[float, float, float, float],
+    cache_dir: Path,
+    *,
+    log_fn=log,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """SLGA/ASF 0-5 and 5-15 cm slabs, depth-weighted to 0-10 cm."""
+    import requests  # noqa: F401  (used by australia_soil)
+
+    sys.path.insert(0, str(_soil_module_path("australia-soil")))
+    import australia_soil as aus
+
+    out_dir = cache_dir / "slga"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta: dict[str, Any] = {"source": "SLGA/ASF v2 (CSIRO DAP keyless mirror, CC-BY 4.0)", "properties": {}, "depth": "0-10cm weighted from 0-5 & 5-15 cm"}
+    features: dict[str, np.ndarray] = {}
+    for prop, name in SLGA_PROPS.items():
+        slabs: list[tuple[np.ndarray, float]] = []
+        prop_meta: dict[str, Any] = {"provider_property": prop}
+        for depth, weight in (("0-5cm", 5.0), ("5-15cm", 5.0)):
+            tif = out_dir / f"{prop}_{depth}.tif"
+            prov_json = out_dir / f"{prop}_{depth}.json"
+            if not tif.exists():
+                prov = aus.clip_field(bbox_wgs84, tif, prop=prop, depth=depth, source="dap")
+                prov_json.write_text(json.dumps(prov, indent=1, default=str))
+                log_fn(f"  SLGA clip {prop} {depth} ok ({tif.stat().st_size} bytes)")
+            else:
+                prov = json.loads(prov_json.read_text()) if prov_json.exists() else {}
+            arr = read_band_to_grid(tif, grid, 1, "bilinear")
+            slabs.append((arr, weight))
+            if depth == "0-5cm":
+                prop_meta.update(
+                    {
+                        "url": prov.get("url"),
+                        "doi": prov.get("doi"),
+                        "license": prov.get("license"),
+                        "units": prov.get("units"),
+                        "source_kind": prov.get("source_kind", "dap"),
+                    }
+                )
+        num = np.zeros(grid.shape(), dtype="float32")
+        den = np.zeros(grid.shape(), dtype="float32")
+        for arr, w in slabs:
+            ok = np.isfinite(arr)
+            num[ok] += arr[ok] * w
+            den[ok] += w
+        with np.errstate(invalid="ignore", divide="ignore"):
+            features[name] = np.where(den > 0, num / den, np.nan).astype("float32")
+        prop_meta["units_by_depth"] = {"0-5cm": "see url/ProductInfo", "5-15cm": "see url/ProductInfo"}
+        meta["properties"][name] = prop_meta
+    meta["features"] = list(SLGA_PROPS.values())
+    return features, meta
+
+
+def fetch_soilgrids(
+    grid: Grid,
+    bbox_wgs84: tuple[float, float, float, float],
+    cache_dir: Path,
+    *,
+    log_fn=log,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """SoilGrids 250 m 0-5 cm bands with the module's verified scale factors."""
+    sys.path.insert(0, str(_soil_module_path("soilgrids-global")))
+    import soilgrids_global as sg
+
+    out_dir = cache_dir / "soilgrids"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    features: dict[str, np.ndarray] = {}
+    meta: dict[str, Any] = {"source": "ISRIC SoilGrids 250 m (CC-BY 4.0)", "depth": "0-5cm", "bands": {}}
+    for name, (band, depth) in SOILGRIDS_BANDS.items():
+        tif = out_dir / f"{band}_{depth}.tif"
+        if not tif.exists():
+            info = sg.clip_bbox(band, depth, bbox_wgs84, tif)
+            log_fn(f"  SoilGrids clip {band} {depth} ok ({tif.stat().st_size} bytes)")
+        else:
+            info = {}
+        raw = read_band_to_grid(tif, grid, 1, "bilinear")
+        features[name] = np.asarray(sg.apply_scale(raw, band), dtype="float32")
+        meta["bands"][name] = {"band": band, "depth": depth, "stats": info.get("stats") if isinstance(info, dict) else None}
+    meta["features"] = list(SOILGRIDS_BANDS)
+    return features, meta
+
+
+def resolve_country(gdf: gpd.GeoDataFrame, requested: str | None) -> str:
+    if requested:
+        return requested.upper()
+    if "country" in gdf.columns and gdf["country"].notna().any():
+        vals = gdf["country"].dropna().astype(str).str.upper().unique().tolist()
+        return vals[0] if len(vals) == 1 else vals[0]
+    log("WARNING: boundary has no 'country' property and --country not given; using US routing per the soil-routing contract")
+    return "US"
+
+
+# --------------------------------------------------------------------------- #
+# Yield (optional)
+# --------------------------------------------------------------------------- #
+def fetch_yield(
+    path: str | Path,
+    column: str | None,
+    grid: Grid,
+    cache_dir: Path,
+    *,
+    max_fill_m: float = 80.0,
+    log_fn=log,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    p = Path(path)
+    if p.suffix.lower() in {".tif", ".tiff"}:
+        arr = read_band_to_grid(p, grid, 1, "bilinear")
+        meta = {"source": "yield raster", "path": str(p), "column": None}
+    else:
+        g = gpd.read_file(p)
+        if g.crs is None:
+            g = g.set_crs("EPSG:4326")
+        g = g.to_crs(GRID_CRS)
+        if column is None:
+            numeric = [c for c in g.columns if c != "geometry" and np.issubdtype(g[c].dtype, np.number)]
+            if not numeric:
+                raise ValueError("yield file has no numeric attribute column; pass --yield-column")
+            prefer = [c for c in numeric if any(t in c.lower() for t in ("yield", "mass", "wt", "weight", "t_ha", "bu"))]
+            column = (prefer or numeric)[0]
+        geoms = g.geometry
+        pts = geoms if not g.geom_type.isin(["Polygon", "MultiPolygon"]).any() else geoms.representative_point()
+        xs = pts.x.to_numpy()
+        ys = pts.y.to_numpy()
+        vals = g[column].to_numpy(dtype="float64")
+        arr = np.full(grid.shape(), np.nan, dtype="float32")
+        rows, cols = [], []
+        for x, y in zip(xs, ys):
+            r, c = grid.rc(x, y)
+            if 0 <= r < grid.height and 0 <= c < grid.width:
+                rows.append(r)
+                cols.append(c)
+        if not rows:
+            raise ValueError("yield features do not fall inside the grid")
+        cc: dict[tuple[int, int], list[float]] = {}
+        for r, c, v in zip(rows, cols, vals):
+            if np.isfinite(v):
+                cc.setdefault((r, c), []).append(float(v))
+        cells = [(r, c, float(np.mean(vs))) for (r, c), vs in cc.items()]
+        rc = np.array([[c[0], c[1]] for c in cells])
+        vv = np.array([c[2] for c in cells])
+        arr[rc[:, 0], rc[:, 1]] = vv
+        miss = ~np.isfinite(arr)
+        if miss.any():
+            tree = cKDTree(np.c_[rc[:, 1], rc[:, 0]] * grid.res)
+            q = np.argwhere(miss)
+            d, idx = tree.query(np.c_[q[:, 1], q[:, 0]] * grid.res, k=1)
+            ok = d <= max_fill_m
+            arr[q[ok, 0], q[ok, 1]] = vv[idx[ok]]
+        meta = {"source": "yield vector", "path": str(p), "column": column, "n_points": int(len(xs)), "n_cells": int(len(cells))}
+    # unit detection: kg/ha -> t/ha
+    med = float(np.nanmedian(arr)) if np.isfinite(arr).any() else np.nan
+    if np.isfinite(med) and med > 2500:
+        arr = arr / 1000.0
+        meta["unit_detected"] = "kg/ha converted to t/ha"
+    else:
+        meta["unit_detected"] = "assumed t/ha"
+    meta["median_t_ha"] = float(np.nanmedian(arr)) if np.isfinite(arr).any() else None
+    meta["features"] = ["yield"]
+    return {"yield": arr.astype("float32")}, meta
+
+
+# --------------------------------------------------------------------------- #
+# Feature design, k choice, site selection
+# --------------------------------------------------------------------------- #
+def assemble_design(
+    features: dict[str, np.ndarray],
+    mask: np.ndarray,
+    group_weights: dict[str, float] | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Build the weighted, standardised design matrix for the masked pixels.
+
+    Returns X with shape (n_mask, n_features) and metadata (feature order,
+    effective weights, physical values, z arrays on the full grid).
+    """
+    weights = dict(DEFAULT_GROUP_WEIGHTS)
+    if group_weights:
+        weights.update(group_weights)
+    present: dict[str, list[str]] = {}
+    for grp, feats in FEATURE_GROUPS.items():
+        have = [f for f in feats if f in features and features[f] is not None and np.isfinite(features[f][mask]).sum() > 10]
+        if have:
+            present[grp] = have
+            for f in have:
+                features.setdefault(f, None)
+    total_w = sum(weights.get(g, 0.0) for g in present) or 1.0
+    z_arrays: dict[str, np.ndarray] = {}
+    eff_weights: dict[str, float] = {}
+    cols = []
+    names = []
+    for grp, feats in present.items():
+        gw = weights.get(grp, 0.0) / total_w
+        if gw <= 0:
+            continue
+        sub_total = sum(FEATURE_GROUPS[grp][f] for f in feats)
+        for f in feats:
+            arr = features[f].astype("float32")
+            vals = arr[mask]
+            med = float(np.median(vals))
+            q25, q75 = np.percentile(vals, [25, 75])
+            iqr = float(q75 - q25) or (float(np.std(vals)) or 1.0)
+            z = (arr - med) / iqr
+            z = np.clip(z, -3.5, 3.5)
+            z = np.where(np.isfinite(z), z, 0.0).astype("float32")
+            w = gw * (FEATURE_GROUPS[grp][f] / sub_total)
+            z_arrays[f] = z
+            eff_weights[f] = w
+            names.append(f)
+            cols.append((np.sqrt(w) * z)[mask])
+    X = np.column_stack(cols).astype("float32") if cols else np.zeros((int(mask.sum()), 0), dtype="float32")
+    meta = {
+        "feature_order": names,
+        "effective_weights": eff_weights,
+        "group_weights_used": {g: weights.get(g, 0.0) / total_w for g in present},
+        "groups_present": list(present),
+        "z_arrays": z_arrays,
+        "scale": {f: {"median": float(np.median(features[f][mask])), "iqr": float(np.percentile(features[f][mask], 75) - np.percentile(features[f][mask], 25))} for f in names},
+    }
+    return X, meta
+
+
+def choose_k(
+    X_sample: np.ndarray,
+    max_sites: int = 5,
+    min_silhouette: float = 0.18,
+    min_var_explained: float = 0.45,
+    tolerance: float = 0.03,
+    seed: int = 42,
+    *,
+    rule: str = "silhouette",
+    dispersion_target: float | None = None,
+    area_ha: float | None = None,
+    ha_per_site: float | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Fit k=1..max_sites on block-mean features and choose k.
+
+    rule="silhouette" (legacy): among k with silhouette >= min_silhouette and
+        variance explained >= min_var_explained, take the highest silhouette
+        (ties -> smaller k); if none qualifies, smallest k within `tolerance`
+        of the best silhouette; else k=1.
+
+    rule="dispersion": smallest k whose within-stratum dispersion (RMS distance
+        to the centroid in weighted z units) is <= dispersion_target; then apply
+        an area floor: k = max(k_dispersion, ceil(area_ha / ha_per_site)),
+        capped at max_sites.
+    """
+    from sklearn.cluster import KMeans
+    from sklearn.metrics import silhouette_score
+
+    n = len(X_sample)
+    rows: list[dict[str, Any]] = []
+    total_ss = float(((X_sample - X_sample.mean(axis=0)) ** 2).sum())
+    sil_sub = X_sample
+    if len(sil_sub) > 6000:
+        rng = np.random.default_rng(seed)
+        sil_sub = X_sample[rng.choice(len(X_sample), size=6000, replace=False)]
+    for k in range(1, max_sites + 1):
+        km = KMeans(n_clusters=k, n_init=5, random_state=seed).fit(X_sample)
+        inertia = float(km.inertia_)
+        var_exp = 1.0 - inertia / total_ss if total_ss > 0 else float("nan")
+        sil = float("nan")
+        if k > 1:
+            try:
+                sil = float(silhouette_score(sil_sub, km.predict(sil_sub)))
+            except Exception:
+                sil = float("nan")
+        rows.append({
+            "k": k,
+            "inertia": inertia,
+            "variance_explained": var_exp,
+            "silhouette": sil,
+            "rms": float(math.sqrt(inertia / max(1, n))),
+        })
+    chosen = 1
+    if rule == "dispersion":
+        best_rms = float(rows[0]["rms"])
+        k_var = 1 if dispersion_target is None or best_rms <= dispersion_target else max_sites
+        if dispersion_target is not None and best_rms > dispersion_target:
+            ok = [r["k"] for r in rows if r["rms"] <= dispersion_target]
+            k_var = min(ok) if ok else max_sites
+        k_area = 1
+        if area_ha and ha_per_site and ha_per_site > 0:
+            k_area = int(math.ceil(area_ha / ha_per_site))
+        chosen = max(1, min(max(k_var, k_area), max_sites))
+    else:
+        best = max((r["silhouette"] for r in rows if r["k"] > 1 and np.isfinite(r["silhouette"])), default=float("nan"))
+        if np.isfinite(best) and best >= min_silhouette:
+            meeting = [
+                r for r in rows
+                if r["k"] > 1 and np.isfinite(r["silhouette"])
+                and r["silhouette"] >= min_silhouette
+                and r["variance_explained"] >= min_var_explained
+            ]
+            if meeting:
+                best_sil = max(r["silhouette"] for r in meeting)
+                chosen = min(r["k"] for r in meeting if r["silhouette"] >= best_sil - 1e-9)
+            else:
+                cands = [r for r in rows if r["k"] > 1 and np.isfinite(r["silhouette"]) and r["silhouette"] >= best - tolerance]
+                chosen = min(r["k"] for r in cands)
+    for r in rows:
+        r["chosen"] = r["k"] == chosen
+    return rows, chosen
+
+
+def block_keys(mask: np.ndarray, grid: Grid, block_px: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Block id for each masked pixel (row-major) and the pixel row/col indices."""
+    rows, cols = np.nonzero(mask)
+    ncols = grid.width // block_px + 1
+    keys = (rows // block_px).astype(np.int64) * ncols + (cols // block_px).astype(np.int64)
+    return keys, rows, cols
+
+
+def block_means(X: np.ndarray, keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Mean feature vector per block; returns (sorted block ids, block means)."""
+    df = pd.DataFrame(X)
+    df["_block"] = keys
+    g = df.groupby("_block", sort=True).mean()
+    return g.index.to_numpy(dtype=np.int64), g.to_numpy(dtype="float32")
+
+
+def local_heterogeneity(z_arrays: dict[str, np.ndarray], grid: Grid) -> np.ndarray:
+    """Mean |z - 3x3 mean(z)| across features: high on stratum transition edges."""
+    h = np.zeros(grid.shape(), dtype="float32")
+    for f, z in z_arrays.items():
+        smooth = ndimage.uniform_filter(z, size=3, mode="nearest")
+        h += np.abs(z - smooth)
+    h /= max(1, len(z_arrays))
+    return h
+
+
+def pick_sites(
+    features: dict[str, np.ndarray],
+    z_arrays: dict[str, np.ndarray],
+    X: np.ndarray,
+    mask: np.ndarray,
+    field_idx: np.ndarray,
+    field_names: list[str],
+    grid: Grid,
+    *,
+    k: int,
+    separation_m: float = 250.0,
+    min_field_area_ha: float = 5.0,
+    one_per_field: bool = True,
+    block_px: int = 4,
+    heterogeneity: np.ndarray | None = None,
+    seed: int = 42,
+    log_fn=log,
+) -> tuple[list[dict[str, Any]], np.ndarray]:
+    """Cluster block-mean features and choose the most representative feasible pixel
+    per stratum (strata are uniform within each block; sites are picked at pixel
+    resolution). Pass a single-paddock mask for per-paddock selection."""
+    from sklearn.cluster import KMeans
+
+    yy, xx = np.nonzero(mask)
+    Xm = X
+    keys, _, _ = block_keys(mask, grid, block_px)
+    if block_px > 1:
+        bkeys, Xb = block_means(Xm, keys)
+        km = KMeans(n_clusters=k, n_init=10, random_state=seed).fit(Xb)
+        labels_m = km.labels_[np.searchsorted(bkeys, keys)]
+    else:
+        km = KMeans(n_clusters=k, n_init=10, random_state=seed).fit(Xm)
+        labels_m = km.labels_
+    centers = km.cluster_centers_
+    # squared distance of every masked pixel to its cluster centre
+    d2 = ((Xm - centers[labels_m]) ** 2).sum(axis=1)
+
+    # local heterogeneity: mean |z - 3x3 mean(z)| across features (context window)
+    h = heterogeneity if heterogeneity is not None else local_heterogeneity(z_arrays, grid)
+    h_med = float(np.median(h[mask])) or 1.0
+    hn = h / h_med
+
+    labels_full = np.full(grid.shape(), -1, dtype="int16")
+    labels_full[mask] = labels_m
+    order = np.argsort(-np.bincount(labels_m, minlength=k))
+    picked: list[dict[str, Any]] = []
+    used_fields: set[int] = set()
+    picked_xy: list[tuple[float, float]] = []
+
+    def feasible_mask(cand: np.ndarray, allow_used_field: bool, sep: float) -> np.ndarray:
+        f = cand.copy()
+        if one_per_field and not allow_used_field:
+            for fid in used_fields:
+                f &= field_idx != fid
+        if picked_xy:
+            tree = cKDTree(np.array(picked_xy))
+            rr, cc = np.nonzero(f)
+            if rr.size:
+                xs = grid.transform.c + (cc + 0.5) * grid.res
+                ys = grid.transform.f - (rr + 0.5) * grid.res
+                dist, _ = tree.query(np.c_[xs, ys], k=1)
+                ok = dist >= sep
+                f[rr[~ok], cc[~ok]] = False
+        return f
+
+    for c in order:
+        share = float((labels_m == c).sum()) / max(1, len(labels_m))
+        base = np.zeros(grid.shape(), dtype=bool)
+        sel = labels_full == c
+        base[sel] = mask[sel]
+        if not base.any():
+            continue
+        score = np.full(grid.shape(), np.inf, dtype="float32")
+        score[yy[labels_m == c], xx[labels_m == c]] = d2[labels_m == c]
+        score = score + 0.5 * hn
+        relaxed: list[str] = []
+        cand = feasible_mask(base, allow_used_field=False, sep=separation_m)
+        if not cand.any() and one_per_field:
+            relaxed.append("one_site_per_paddock")
+            cand = feasible_mask(base, allow_used_field=True, sep=separation_m)
+        if not cand.any():
+            relaxed.append("separation_halved")
+            cand = feasible_mask(base, allow_used_field=True, sep=separation_m / 2)
+        if not cand.any():
+            relaxed.append("separation_ignored")
+            cand = feasible_mask(base, allow_used_field=True, sep=0.0)
+        if not cand.any():
+            log_fn(f"  cluster {c}: no feasible pixel left (share {share:.1%}) — stratum skipped")
+            continue
+        s = np.where(cand, score, np.inf)
+        r, cc = np.unravel_index(int(np.argmin(s)), s.shape)
+        x, y = grid.xy(int(r), int(cc))
+        fid = int(field_idx[r, cc])
+        picked.append(
+            {
+                "row": int(r),
+                "col": int(cc),
+                "x": x,
+                "y": y,
+                "cluster": int(c),
+                "share_pct": round(share * 100.0, 1),
+                "field_index": fid,
+                "field": field_names[fid - 1] if 1 <= fid <= len(field_names) else "outside",
+                "score": float(s[r, cc]),
+                "constraints_relaxed": relaxed,
+                "labels": labels_full,
+            }
+        )
+        used_fields.add(fid)
+        picked_xy.append((x, y))
+    return picked, labels_full
+
+
+# --------------------------------------------------------------------------- #
+# Outputs
+# --------------------------------------------------------------------------- #
+def _fmt(v: Any, nd: int = 2) -> str:
+    try:
+        f = float(v)
+    except Exception:
+        return str(v)
+    return "" if not np.isfinite(f) else f"{f:.{nd}f}"
+
+
+def write_sites(
+    chosen: list[dict[str, Any]],
+    features: dict[str, np.ndarray],
+    grid: Grid,
+    gdf_fields: gpd.GeoDataFrame,
+    field_names: list[str],
+    out_dir: Path,
+    plot_radius_m: float,
+    farm: str,
+) -> gpd.GeoDataFrame:
+    """Assign site ids, write sites.geojson/csv and site plot buffers."""
+    ordered = sorted(chosen, key=lambda d: (d["field_index"], d["cluster"]))
+    records: list[dict[str, Any]] = []
+    points: list[Point] = []
+    for i, s in enumerate(ordered):
+        sid = f"S{i + 1}"
+        s["site_id"] = sid
+        fid = int(s["field_index"])
+        x, y = float(s["x"]), float(s["y"])
+        dist = float(gdf_fields.geometry.iloc[fid - 1].boundary.distance(Point(x, y)))
+        rec: dict[str, Any] = {
+            "site_id": sid,
+            "farm": farm,
+            "field": s["field"],
+            "field_id": str(gdf_fields["field_id"].iloc[fid - 1]) if "field_id" in gdf_fields.columns else f"F{fid}",
+            "paddock_area_ha": round(float(s.get("paddock_area_ha", np.nan)), 1),
+            "interior_ha": round(float(s.get("interior_ha", np.nan)), 1),
+            "n_sites_in_paddock": int(s.get("n_sites_in_paddock", 1)),
+            "site_in_paddock": int(s["cluster"]) + 1,
+            "stratum_share_pct": round(float(s["share_pct"]), 1),
+            "plot_radius_m": plot_radius_m,
+            "dist_to_boundary_m": round(dist, 1),
+            "score": round(float(s["score"]), 3),
+            "constraints_relaxed": ";".join(s["constraints_relaxed"]),
+        }
+        for f, arr in features.items():
+            if arr is not None:
+                rec[f] = float(arr[int(s["row"]), int(s["col"])])
+        records.append(rec)
+        points.append(Point(x, y))
+    g = gpd.GeoDataFrame(records, geometry=points, crs=GRID_CRS).to_crs(4326)
+    g["lon"] = g.geometry.x.round(6)
+    g["lat"] = g.geometry.y.round(6)
+    cols = [c for c in g.columns if c not in ("geometry", "lon", "lat")]
+    idx = cols.index("constraints_relaxed") + 1
+    g = g[cols[:idx] + ["lon", "lat"] + cols[idx:] + ["geometry"]]
+    for c in g.columns:
+        if c in ("geometry", "site_id", "farm", "field", "field_id", "lon", "lat", "constraints_relaxed"):
+            continue
+        if np.issubdtype(g[c].dtype, np.number):
+            g[c] = g[c].astype(float).round(3)
+    g.to_file(out_dir / "sites.geojson", driver="GeoJSON")
+    g.drop(columns="geometry").to_csv(out_dir / "sites.csv", index=False)
+    gm = g.to_crs(GRID_CRS)
+    plots = gpd.GeoDataFrame(
+        {"site_id": g["site_id"].tolist(), "field": g["field"].tolist(), "plot_radius_m": plot_radius_m},
+        geometry=[pt.buffer(plot_radius_m) for pt in gm.geometry],
+        crs=GRID_CRS,
+    ).to_crs(4326)
+    plots.to_file(out_dir / "site_plots.geojson", driver="GeoJSON")
+    return g
+
+
+def write_paddock_tables(
+    paddock_meta: list[dict[str, Any]],
+    k_rows: list[dict[str, Any]],
+    sites: gpd.GeoDataFrame,
+    out_dir: Path,
+) -> list[dict[str, Any]]:
+    """Write paddock_summary.csv and k_selection_by_paddock.csv; return summary rows."""
+    import csv
+
+    mind = {}
+    if len(sites):
+        for fid, sub in sites.groupby("field_id"):
+            mind[str(fid)] = float(sub["dist_to_boundary_m"].min())
+    rows = []
+    for m in paddock_meta:
+        rows.append(
+            {
+                "field": m["field"],
+                "field_id": m["field_id"],
+                "area_ha": m["area_ha"],
+                "interior_ha": m["interior_ha"],
+                "n_sites": m["n_sites"],
+                "rms1": m.get("rms1"),
+                "rms_chosen": m.get("rms_chosen"),
+                "k_dispersion": m.get("k_dispersion"),
+                "k_area": m.get("k_area"),
+                "variance_explained": None if m.get("variance_explained") is None else round(float(m["variance_explained"]), 3),
+                "silhouette": None if m.get("silhouette") is None else round(float(m["silhouette"]), 3),
+                "min_site_boundary_dist_m": None if m["field_id"] not in mind else round(mind[m["field_id"]], 1),
+            }
+        )
+    if rows:
+        with open(out_dir / "paddock_summary.csv", "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+    if k_rows:
+        keys = ["field", "field_id", "k", "inertia", "variance_explained", "silhouette", "rms", "chosen"]
+        with open(out_dir / "k_selection_by_paddock.csv", "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=keys, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(k_rows)
+    return rows
+
+
+def make_map(
+    features: dict[str, np.ndarray],
+    chosen: list[dict[str, Any]],
+    gdf_fields: gpd.GeoDataFrame,
+    grid: Grid,
+    out_dir: Path,
+    plot_radius_m: float,
+    paddock_meta: list[dict[str, Any]],
+    coverage: dict[str, float] | None = None,
+    farm: str = "",
+    has_yield: bool = False,
+) -> Path:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import BoundaryNorm
+
+    panels: list[tuple[str, str, str]] = []
+    for f, title, cmap in [
+        ("ndvi_median", "Sentinel-2 median NDVI (May-Oct)", "RdYlGn"),
+        ("ndvi_p10", "NDVI 10th percentile (poor-zone signal)", "RdYlGn"),
+        ("ndvi_p90", "NDVI 90th percentile (peak biomass)", "RdYlGn"),
+        ("ndvi_cv", "NDVI CV (higher = less stable)", "magma_r"),
+        ("barest_blue", "Barest-earth blue reflectance", "cividis"),
+        ("bare_bsi", "Bare Soil Index (barest earth)", "BrBG"),
+        ("clay", "SLGA clay, 0-10 cm (%)", "YlOrBr"),
+        ("sand", "SLGA sand, 0-10 cm (%)", "YlOrBr_r"),
+        ("soc", "SLGA organic carbon, 0-10 cm (%)", "Greens"),
+        ("ph", "SLGA pH(CaCl2), 0-10 cm", "coolwarm"),
+        ("cec", "SLGA CEC, 0-10 cm (meq/100g)", "PuBu"),
+        ("yield", "Yield (t/ha)", "YlGn"),
+    ]:
+        if f in features and features[f] is not None and np.isfinite(features[f]).sum() > 100:
+            if coverage is not None and coverage.get(f, 1.0) < 0.95:
+                title = title + " (white = no data)"
+            panels.append((f, title, cmap))
+    n = len(panels) + 1
+    ncols = 4
+    nrows = int(math.ceil(n / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.6 * ncols, 4.1 * nrows), squeeze=False)
+    extent = (grid.bounds[0], grid.bounds[2], grid.bounds[1], grid.bounds[3])
+    ordered = sorted(chosen, key=lambda d: int(str(d.get("site_id", "S0"))[1:] or 0))
+    for ax, (f, title, cmap) in zip(axes.flat, panels):
+        arr = features[f].copy()
+        arr[~np.isfinite(arr)] = np.nan
+        comp = arr[np.isfinite(arr)]
+        vmin, vmax = np.percentile(comp, [2, 98])
+        im = ax.imshow(arr, extent=extent, origin="upper", cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest")
+        plt.colorbar(im, ax=ax, fraction=0.035, pad=0.02)
+        ax.set_title(title, fontsize=9)
+        ax.tick_params(labelleft=False, labelbottom=False, left=False, bottom=False)
+        gdf_fields.to_crs(GRID_CRS).boundary.plot(ax=ax, color="0.25", linewidth=0.35)
+        for s in ordered:
+            ax.plot(s["x"], s["y"], marker="o", ms=5, mfc="white", mec="black", mew=1.0, zorder=5)
+
+    ax = axes.flat[len(panels)]
+    gd = gdf_fields.to_crs(GRID_CRS).copy()
+    meta_by_idx = {m["field_index"]: m for m in paddock_meta}
+    gd["n_sites"] = [int(meta_by_idx.get(i + 1, {}).get("n_sites", 0)) for i in range(len(gd))]
+    maxk = max(1, int(gd["n_sites"].max()))
+    cmap2 = plt.get_cmap("YlOrRd", maxk)
+    bounds = np.arange(0.5, maxk + 1.5, 1.0)
+    norm2 = BoundaryNorm(bounds, cmap2.N)
+    gd.plot(column="n_sites", ax=ax, cmap=cmap2, norm=norm2, edgecolor="0.3", linewidth=0.45, zorder=1)
+    for s in ordered:
+        ax.plot(s["x"], s["y"], marker="o", ms=5.5, mfc="white", mec="black", mew=1.1, zorder=5)
+        ax.add_patch(plt.Circle((s["x"], s["y"]), plot_radius_m, color="red", fill=False, lw=0.9, zorder=4))
+        if len(ordered) <= 60:
+            ax.annotate(s.get("site_id", ""), (s["x"], s["y"]), xytext=(3, 3), textcoords="offset points",
+                        fontsize=4.6, zorder=6, bbox=dict(boxstyle="round,pad=0.1", fc="white", ec="none", alpha=0.65))
+    sm = plt.cm.ScalarMappable(cmap=cmap2, norm=norm2)
+    sm.set_array([])
+    cb = fig.colorbar(sm, ax=ax, fraction=0.035, pad=0.02, ticks=list(range(1, maxk + 1)))
+    cb.set_label("sites per paddock", fontsize=7)
+    ax.set_title(f"Sites per paddock (1-{maxk}) + selected sites", fontsize=9)
+    ax.tick_params(labelleft=False, labelbottom=False, left=False, bottom=False)
+    for ax in axes.flat[len(panels) + 1:]:
+        ax.axis("off")
+    yield_note = "yield included" if has_yield else "yield NOT supplied — NDVI productivity proxy only"
+    title = f"Soil sampling site selection — {farm}" if farm else "Soil sampling site selection"
+    fig.suptitle(title, fontsize=13, y=0.995)
+    fig.text(0.5, 0.957, f"Sentinel-2 NDVI (May-Oct) + DEA barest-earth blue + SLGA soil; {yield_note}",
+             ha="center", fontsize=8, color="0.3")
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    path = out_dir / "map_sites.png"
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    return path
+
+
+def write_report(
+    out_dir: Path,
+    sites: gpd.GeoDataFrame,
+    paddock_rows: list[dict[str, Any]],
+    features: dict[str, np.ndarray],
+    meta: dict[str, Any],
+    design: dict[str, Any],
+    gdf_fields: gpd.GeoDataFrame,
+    plot_radius_m: float,
+    headland_m: float,
+    farm: str,
+) -> None:
+    counts = [int(r["n_sites"]) for r in paddock_rows if r["n_sites"] > 0]
+    lines: list[str] = []
+    lines.append(f"# Soil sampling site selection — {farm}")
+    lines.append("")
+    lines.append(f"Generated: {utcnow()}")
+    lines.append("")
+    if counts:
+        lines.append(f"Selected **{len(sites)} sites across {len(counts)} paddocks** "
+                     f"({len(gdf_fields)} paddocks after filters, {gdf_fields.to_crs(GRID_CRS).area.sum() / 1e4:,.0f} ha): "
+                     f"**{min(counts)}-{max(counts)} sites per paddock** (mean {np.mean(counts):.1f}, median {np.median(counts):.0f}); "
+                     f"{sum(1 for c in counts if c == 1)} paddock(s) needed one site and "
+                     f"{sum(1 for c in counts if c >= 3)} needed three or more.")
+        lines.append("")
+        lines.append("Each paddock was stratified **independently**: its own within-paddock feature variability drives "
+                     "how many sites it receives, capped at `--max-sites` (default 5).")
+    lines.append("")
+    lines.append("## Sites per paddock")
+    lines.append("")
+    lines.append("| field | area ha | interior ha | sites | dispersion before | dispersion after | variance explained | silhouette | min site-boundary dist (m) |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
+    for r in paddock_rows:
+        if r["n_sites"] <= 0:
+            continue
+        lines.append(f"| {r['field']} | {_fmt(r['area_ha'], 1)} | {_fmt(r['interior_ha'], 1)} | {r['n_sites']} | "
+                     f"{_fmt(r.get('rms1'), 2)} | {_fmt(r.get('rms_chosen'), 2)} | "
+                     f"{_fmt(r['variance_explained'], 3)} | {_fmt(r['silhouette'], 3)} | {_fmt(r['min_site_boundary_dist_m'], 1)} |")
+    lines.append("")
+    lines.append("## Selected sites")
+    lines.append("")
+    show = ["site_id", "field", "site_in_paddock", "stratum_share_pct", "lon", "lat"]
+    for f in ("ndvi_median", "ndvi_p10", "barest_blue", "clay", "soc", "ph", "yield"):
+        if f in sites.columns:
+            show.append(f)
+    show += ["dist_to_boundary_m"]
+    lines.append("| " + " | ".join(show) + " |")
+    lines.append("|" + "|".join(["---"] * len(show)) + "|")
+    for _, r in sites.iterrows():
+        vals = []
+        for c in show:
+            if c in ("site_id", "field"):
+                vals.append(str(r[c]))
+            else:
+                vals.append(_fmt(r[c], 3 if c in ("ndvi_median", "ndvi_p10", "barest_blue") else 1))
+        lines.append("| " + " | ".join(vals) + " |")
+    lines.append("")
+    lines.append(f"Each site is a composite-sampling plot of radius {plot_radius_m} m (~{math.pi * plot_radius_m ** 2 / 10000:.2f} ha), "
+                 f"with its centre at least {headland_m + plot_radius_m:.0f} m inside the paddock boundary "
+                 f"(headland {headland_m:.0f} m + plot radius). `stratum_share_pct` is the share of that paddock's interior "
+                 f"in the site's stratum. `dist_to_boundary_m` is the measured distance from the site point to the paddock boundary.")
+    lines.append("")
+    lines.append("## How the number of sites per paddock was chosen")
+    lines.append("")
+    selm = meta.get("selection", {})
+    if selm.get("k_rule", "dispersion") == "dispersion":
+        lines.append("For every paddock separately, 40 m block means of the standardised, weighted features were clustered for "
+                     "k = 1..`--max-sites` (capped at `floor(interior_ha / --min-ha-per-site)`). Within-stratum dispersion is the "
+                     "RMS distance from the cluster centroid in weighted z units. The chosen k is the smallest k that brings "
+                     f"dispersion down to the target of **{_fmt(selm.get('dispersion_target'), 2)}** "
+                     f"({selm.get('dispersion_target_rule', '')}), i.e. at most the typical paddock's total variability; "
+                     "then an area floor is applied: k = max(k_dispersion, ceil(area_ha / `--ha-per-site`)). "
+                     "The full k table (dispersion, variance explained, silhouette) is in `k_selection_by_paddock.csv`.")
+    else:
+        lines.append("For every paddock separately, 40 m block means of the standardised, weighted features were clustered for "
+                     "k = 1..`--max-sites` (capped by area: at least `--min-ha-per-site` ha of interior per site). "
+                     "The chosen k is the highest-silhouette k with silhouette >= 0.18 and variance explained >= 0.45; "
+                     "if none meets the variance target, the smallest k within 0.03 of the best silhouette; otherwise k = 1. "
+                     "The full per-paddock table is in `k_selection_by_paddock.csv`.")
+    lines.append("")
+    if meta.get("effective_site_separation_m"):
+        lines.append(f"Site spacing inside a paddock is min(`--site-separation-m` cap, 0.7*sqrt(interior_ha*10000/k)); "
+                     f"median across paddocks {float(meta['effective_site_separation_m']):.0f} m.")
+        lines.append("")
+    lines.append("## Data used")
+    lines.append("")
+    s2 = meta.get("s2", {})
+    lines.append(f"- NDVI: {s2.get('scene_count', '?')} Sentinel-2 L2A scenes, May-Oct of {s2.get('start', '?')[:4]}-{s2.get('end', '?')[:4]}, "
+                 f"cloud cover < {s2.get('max_cloud')}%, SCL-masked; metrics median / p10 / p90 / CV (min {s2.get('min_observations')} observations).")
+    be = meta.get("barest", {})
+    line = f"- Barest earth: {be.get('source', 'not used')}" + (f" — tile {be.get('tile')}" if be.get("tile") else "")
+    gf = be.get("gap_fill")
+    if gf:
+        line += (f"; DEA coverage {gf.get('coverage_before', 1.0):.0%} of paddock interior, filled to "
+                 f"{gf.get('coverage_after', 1.0):.0%} with the Sentinel-2 bare-soil blue composite"
+                 f" (level-matched to DEA; see provenance.json)")
+    lines.append(line)
+    soil = meta.get("soil", {})
+    lines.append(f"- Soil: {soil.get('source', 'not used')} ({soil.get('depth', '')}); properties: {', '.join(soil.get('features', []))}")
+    yl = meta.get("yield")
+    if yl:
+        lines.append(f"- Yield: {yl.get('source')} ({yl.get('path')}); column {yl.get('column')}; {yl.get('unit_detected')}")
+    else:
+        lines.append("- Yield: **not supplied** — yield weight redistributed over the other groups; NDVI peak (p90) is a productivity proxy only.")
+    lines.append("")
+    lines.append("Weights used (groups, after re-normalising to available data): " + ", ".join(f"{k}={v:.2f}" for k, v in design["group_weights_used"].items()))
+    lines.append("")
+    lines.append("Effective feature weights: " + ", ".join(f"{k}={v:.3f}" for k, v in design["effective_weights"].items()))
+    lines.append("")
+    lines.append("## Caveats")
+    lines.append("")
+    lines.append("- Gridded soil layers (SLGA/ASF, SoilGrids) are model-derived estimates, not a soil survey; they stratify sampling, they do not replace lab results.")
+    lines.append("- NDVI integrates crop/pasture history and management, not only soil; combine the strata with local knowledge (drainage, rock, old tracks, fertiliser history).")
+    lines.append("- Barest-earth blue is a bare-soil reflectance composite (DEA Sentinel-2 Barest Earth, 2017-2020); atmospheric/illumination differences and residual stubble can affect it. Treat it as a relative within-paddock covariate.")
+    lines.append("- If yield was not supplied, the selection cannot balance yield zones; supply yield monitor data to enable the yield stratum.")
+    lines.append("- Paddocks under `--min-area-ha` (default 5 ha; e.g. feedlots/holding paddocks) were not assigned sites.")
+    lines.append("")
+    lines.append("## Sampling protocol suggestion")
+    lines.append("")
+    lines.append(f"- At each site, collect 8-12 cores (0-10 cm) within the {plot_radius_m:.0f} m radius, composite and mix; subsample ~500 g.")
+    lines.append("- Record GPS point, photograph the plot and any surface features; avoid dams, gates, tree lines, old stock camps and fertiliser dumps inside the plot.")
+    lines.append("- Test for the analytes that matter to your decision (e.g. pH, OC, P, K, S, CEC, texture); keep the lab and depth protocol constant across sites and seasons.")
+    lines.append("- Where a chosen site is impractical (rock, infrastructure), use the same paddock stratum's next-best pixel (re-run with a higher score rank or inspect the feature grids).")
+    (out_dir / "report.md").write_text("\n".join(lines) + "\n")
+
+
+# --------------------------------------------------------------------------- #
+# Main workflow
+# --------------------------------------------------------------------------- #
+def run(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = out_dir / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    log_fn = (lambda m: log(m)) if not args.quiet else (lambda m: None)
+
+    if args.boundaries is None:
+        raise SystemExit("--boundaries is required for the select workflow")
+    gdf = gpd.read_file(args.boundaries)
+    name_col = args.name_column
+    if name_col not in gdf.columns:
+        if "field" in gdf.columns:
+            name_col = "field"
+        else:
+            gdf["field"] = [f"field_{i + 1}" for i in range(len(gdf))]
+            name_col = "field"
+    if gdf.crs is None:
+        gdf = gdf.set_crs("EPSG:4326")
+    country = resolve_country(gdf, args.country)
+    farm = args.farm or (str(gdf["farm"].iloc[0]) if "farm" in gdf.columns else Path(args.boundaries).stem)
+    gdf = gdf.to_crs(GRID_CRS)
+    areas = gdf.geometry.area / 1e4
+    if args.min_area_ha > 0:
+        keep = areas >= args.min_area_ha
+        dropped = int((~keep).sum())
+        if dropped:
+            log_fn(f"Filtered {dropped} paddock(s) below {args.min_area_ha} ha (e.g. feedlots/small paddocks)")
+        gdf = gdf[keep].reset_index(drop=True)
+    if len(gdf) == 0:
+        raise SystemExit("no paddocks left after --min-area-ha filter")
+    gdf = gdf.copy()
+    gdf[name_col] = gdf[name_col].astype(str)
+    if "field_id" not in gdf.columns:
+        gdf["field_id"] = [f"F{i + 1}" for i in range(len(gdf))]
+    gdf["field_id"] = gdf["field_id"].astype(str)
+
+    grid = make_grid(gdf, res_m=args.res_m, pad_m=max(80.0, 2 * (args.headland_m + args.plot_radius_m)))
+    field_idx, field_names = rasterize_fields(gdf, grid, name_col)
+    inside_all = field_idx > 0
+    interior_idx = rasterize_eroded(gdf, grid, args.headland_m + args.plot_radius_m)
+    interior = interior_idx > 0
+    log_fn(f"Grid {grid.width}x{grid.height} @ {grid.res} m; {len(gdf)} paddocks; "
+           f"interior fraction {interior.sum() / max(1, inside_all.sum()):.2%}")
+
+    features: dict[str, np.ndarray] = {}
+    meta: dict[str, Any] = {"generated": utcnow(), "farm": farm, "boundaries": str(args.boundaries), "country": country,
+                            "params": {k: v for k, v in vars(args).items() if k not in ("quiet",)}}
+
+    feat_cache = out_dir / "features.npz"
+    reuse = args.reuse_features and feat_cache.exists()
+    if reuse:
+        log_fn(f"Reusing cached features: {feat_cache}")
+        z = np.load(feat_cache)
+        for k in z.files:
+            features[k] = z[k]
+        meta_path = out_dir / "features_meta.json"
+        if meta_path.exists():
+            meta.update(json.loads(meta_path.read_text()))
+    else:
+        bbox_wgs = gdf.to_crs(4326).total_bounds.tolist()
+        log_fn("Fetching Sentinel-2 NDVI metrics ...")
+        f_s2, m_s2 = fetch_ndvi_metrics(
+            grid, bbox_wgs, args.start, args.end, cache_dir,
+            max_cloud=args.max_cloud, threads=args.threads, min_obs=args.min_obs, log_fn=log_fn,
+        )
+        features.update(f_s2)
+        meta["s2"] = m_s2
+        log_fn("Fetching barest-earth blue ...")
+        f_be, m_be = fetch_barest_earth(grid, cache_dir, source=args.barest_earth, log_fn=log_fn)
+        features.update(f_be)
+        meta["barest"] = m_be
+        if args.barest_earth != "none":
+            have_dea = features.get("barest_blue") is not None
+            cov = float(np.isfinite(features["barest_blue"][interior]).mean()) if have_dea else 0.0
+            if (not have_dea) or cov < 0.98:
+                log_fn(f"Barest Earth blue covers {cov:.1%} of paddock interior — building Sentinel-2 bare-soil blue composite ...")
+                s2_blue, m_s2b = fetch_s2_bare_blue(
+                    grid, bbox_wgs, args.start, args.end, cache_dir,
+                    max_cloud=args.max_cloud, threads=args.threads, log_fn=log_fn,
+                )
+                if have_dea:
+                    old = features["barest_blue"]
+                    ov = np.isfinite(old) & np.isfinite(s2_blue) & interior
+                    gain, offset = 1.0, 0.0
+                    if ov.sum() > 1000:
+                        smed = float(np.median(s2_blue[ov]))
+                        siqr = float(np.percentile(s2_blue[ov], 75) - np.percentile(s2_blue[ov], 25))
+                        dmed = float(np.median(old[ov]))
+                        diqr = float(np.percentile(old[ov], 75) - np.percentile(old[ov], 25))
+                        if siqr > 1e-6 and diqr > 1e-6:
+                            gain = diqr / siqr
+                            offset = dmed - gain * smed
+                    s2_adj = (s2_blue * gain + offset).astype("float32")
+                    filled = np.where(np.isfinite(old), old, s2_adj).astype("float32")
+                    nfill = int((~np.isfinite(old) & np.isfinite(s2_adj) & interior).sum())
+                    features["barest_blue"] = filled
+                    m_be["gap_fill"] = {**m_s2b, "filled_pixels_in_interior": nfill,
+                                        "coverage_before": round(cov, 3),
+                                        "coverage_after": round(float(np.isfinite(filled[interior]).mean()), 3),
+                                        "level_match_to_dea": {"method": "robust median/IQR affine on overlapping pixels",
+                                                               "gain": round(gain, 4), "offset": round(offset, 4)}}
+                    log_fn(f"  barest blue coverage {cov:.1%} -> {m_be['gap_fill']['coverage_after']:.1%} after S2 gap fill (level-match gain={gain:.2f}, offset={offset:+.3f})")
+                else:
+                    features["barest_blue"] = s2_blue.astype("float32")
+                    meta["barest"] = {**m_s2b, "gap_fill": {"coverage_after": round(float(np.isfinite(s2_blue[interior]).mean()), 3)}}
+                    log_fn(f"  using Sentinel-2 bare-soil blue composite (coverage {meta['barest']['gap_fill']['coverage_after']:.1%})")
+        log_fn("Fetching soil grids ...")
+        if country == "AU" and args.soil_source in ("auto", "slga"):
+            f_soil, m_soil = fetch_slga(grid, tuple(bbox_wgs), cache_dir, log_fn=log_fn)
+        elif args.soil_source in ("auto", "soilgrids"):
+            f_soil, m_soil = fetch_soilgrids(grid, tuple(bbox_wgs), cache_dir, log_fn=log_fn)
+        else:
+            f_soil, m_soil = {}, {"source": "none"}
+        features.update(f_soil)
+        meta["soil"] = m_soil
+        if args.yield_file:
+            log_fn("Loading yield layer ...")
+            f_y, m_y = fetch_yield(args.yield_file, args.yield_column, grid, cache_dir, log_fn=log_fn)
+            features.update(f_y)
+            meta["yield"] = m_y
+        else:
+            meta["yield"] = None
+        np.savez_compressed(feat_cache, **{k: v for k, v in features.items() if v is not None})
+        (out_dir / "features_meta.json").write_text(json.dumps(meta, indent=1, default=str))
+
+    for k, v in features.items():
+        write_geotiff(out_dir / "features" / f"{k}.tif", v, grid)
+
+    log_fn("Assembling feature space ...")
+    X, design = assemble_design(features, interior, group_weights=json.loads(args.weights) if args.weights else None)
+    z_arrays = design["z_arrays"]
+    log_fn(f"Features: {design['feature_order']}; weights: " + ", ".join(f"{k}={v:.2f}" for k, v in design["group_weights_used"].items()))
+
+    h = local_heterogeneity(z_arrays, grid)
+    block_px = max(1, int(round(args.strata_res_m / args.res_m)))
+    rows_all, cols_all = np.nonzero(interior)
+    fids_all = interior_idx[rows_all, cols_all]
+
+    all_chosen: list[dict[str, Any]] = []
+    paddock_meta: list[dict[str, Any]] = []
+    k_rows: list[dict[str, Any]] = []
+    seps: list[float] = []
+    log_fn(f"Per-paddock stratification (block {args.strata_res_m:.0f} m, max {args.max_sites} sites/paddock, k rule={args.k_rule}) ...")
+
+    # Pass 1: geometry and total dispersion (k=1 RMS in weighted z units) per paddock.
+    paddock_data: dict[int, dict[str, Any]] = {}
+    for fid in sorted(int(v) for v in np.unique(fids_all)):
+        mask_f = interior & (interior_idx == fid)
+        npx = int(mask_f.sum())
+        if npx < max(16, block_px * block_px):
+            log_fn(f"  {field_names[fid - 1]}: interior too small ({npx} px) — skipped")
+            continue
+        X_f = X[fids_all == fid]
+        bkeys, Xb = block_means(X_f, block_keys(mask_f, grid, block_px)[0])
+        centered = Xb - Xb.mean(axis=0)
+        rms1 = float(np.sqrt(np.mean(np.sum(centered * centered, axis=1))))
+        paddock_data[fid] = {
+            "mask": mask_f,
+            "X": X_f,
+            "Xb": Xb,
+            "npx": npx,
+            "interior_ha": npx * args.res_m * args.res_m / 1e4,
+            "name": field_names[fid - 1],
+            "fid_str": str(gdf["field_id"].iloc[fid - 1]),
+            "area_ha": float(gdf.geometry.area.iloc[fid - 1] / 1e4),
+            "rms1": rms1,
+        }
+    if args.dispersion_target is not None:
+        disp_target = float(args.dispersion_target)
+    else:
+        disp_target = float(np.median([p["rms1"] for p in paddock_data.values()])) if paddock_data else 0.5
+    log_fn(f"Dispersion target (within-stratum RMS, weighted z): {disp_target:.3f}")
+
+    # Pass 2: choose k per paddock and pick sites.
+    for fid, pd in paddock_data.items():
+        mask_f = pd["mask"]
+        X_f = pd["X"]
+        npx = pd["npx"]
+        interior_ha = pd["interior_ha"]
+        name = pd["name"]
+        fid_str = pd["fid_str"]
+        area_ha = pd["area_ha"]
+        rms1 = pd["rms1"]
+        k_rows_f: list[dict[str, Any]] = []
+        k_area_cap = max(1, int(math.floor(interior_ha / max(args.min_ha_per_site, 0.01))))
+        k_cap = min(args.max_sites, k_area_cap)
+        area_capped = k_cap < args.max_sites
+        k_var, k_area = 1, 1
+        if str(args.n_sites) != "auto":
+            k_f = min(int(args.n_sites), k_cap)
+        else:
+            keys_f = block_keys(mask_f, grid, block_px)[0]
+            bkeys, Xb = block_means(X_f, keys_f)
+            if len(Xb) < 2:
+                k_f = 1
+            else:
+                k_rows_f, k_f = choose_k(
+                    Xb, max_sites=k_cap,
+                    min_silhouette=args.min_silhouette, min_var_explained=args.min_var_explained,
+                    rule=args.k_rule, dispersion_target=disp_target,
+                    area_ha=area_ha, ha_per_site=args.ha_per_site,
+                )
+                if args.k_rule == "dispersion":
+                    okr = [r["k"] for r in k_rows_f if r["rms"] <= disp_target]
+                    k_var = min(okr) if okr else k_cap
+                    k_area = int(math.ceil(area_ha / args.ha_per_site)) if args.ha_per_site else 1
+            for r in k_rows_f:
+                rr = dict(r)
+                rr["field"] = name
+                rr["field_id"] = fid_str
+                k_rows.append(rr)
+        k_f = max(1, min(k_f, k_cap))
+        sep = min(args.site_separation_m, max(40.0, 0.7 * math.sqrt(interior_ha * 1e4 / max(1, k_f))))
+        seps.append(sep)
+        chosen_f, labels_f = pick_sites(
+            features, z_arrays, X_f, mask_f, interior_idx, field_names, grid,
+            k=k_f, separation_m=sep, one_per_field=False, block_px=block_px, heterogeneity=h,
+            log_fn=lambda m: None,
+        )
+        kchosen = next((r for r in k_rows_f if r.get("chosen")), {})
+        for s in chosen_f:
+            s.update({
+                "paddock_area_ha": area_ha,
+                "interior_ha": interior_ha,
+                "n_sites_in_paddock": len(chosen_f),
+            })
+        all_chosen.extend(chosen_f)
+        paddock_meta.append({
+            "field_index": fid,
+            "field": name,
+            "field_id": fid_str,
+            "area_ha": round(area_ha, 1),
+            "interior_ha": round(interior_ha, 1),
+            "n_sites": len(chosen_f),
+            "rms1": round(rms1, 3),
+            "rms_chosen": None if not kchosen else round(float(kchosen["rms"]), 3),
+            "k_dispersion": k_var,
+            "k_area": k_area,
+            "variance_explained": kchosen.get("variance_explained"),
+            "silhouette": kchosen.get("silhouette"),
+            "area_capped": area_capped,
+        })
+        log_fn(f"  {name}: {len(chosen_f)} site(s) — rms {rms1:.2f}->{_fmt(kchosen.get('rms'), 2)} (target {disp_target:.2f}), "
+               f"k_var={k_var}, k_area={k_area}, area {area_ha:.0f} ha, interior {interior_ha:.0f} ha, spacing {sep:.0f} m")
+    if not all_chosen:
+        raise SystemExit("no sites could be placed (check boundary size and headland/plot radius)")
+
+    sites = write_sites(all_chosen, features, grid, gdf, field_names, out_dir, args.plot_radius_m, farm)
+    paddock_rows = write_paddock_tables(paddock_meta, k_rows, sites, out_dir)
+
+    coverage = {k: float(np.isfinite(v[interior]).mean()) for k, v in features.items() if v is not None}
+    meta["feature_coverage_in_interior"] = {k: round(v, 3) for k, v in coverage.items()}
+    png = make_map(features, all_chosen, gdf, grid, out_dir, args.plot_radius_m, paddock_meta,
+                   coverage=coverage, farm=farm, has_yield=meta.get("yield") is not None)
+
+    meta["design"] = {k: v for k, v in design.items() if k != "z_arrays"}
+    meta["selection"] = {
+        "mode": "per_paddock",
+        "k_rule": args.k_rule,
+        "max_sites_per_paddock": args.max_sites,
+        "min_ha_per_site": args.min_ha_per_site,
+        "ha_per_site": args.ha_per_site,
+        "dispersion_target": round(disp_target, 4),
+        "dispersion_target_rule": "farm median of per-paddock k=1 RMS (weighted z)" if args.dispersion_target is None else "user supplied",
+        "min_silhouette": args.min_silhouette,
+        "min_var_explained": args.min_var_explained,
+        "strata_res_m": args.strata_res_m,
+        "site_separation_m_cap": args.site_separation_m,
+        "k_selection_rows": k_rows,
+        "paddock_summary": paddock_rows,
+        "note": "Each paddock is clustered independently; k tracks that paddock's absolute dispersion and area.",
+    }
+    meta["effective_site_separation_m"] = round(float(np.median(seps)), 1) if seps else None
+    meta["sites"] = sites.drop(columns="geometry").to_dict(orient="records")
+    meta["outputs"] = {
+        "sites_geojson": "sites.geojson", "plots_geojson": "site_plots.geojson", "map_png": png.name,
+        "report": "report.md", "paddock_summary": "paddock_summary.csv",
+        "k_selection_by_paddock": "k_selection_by_paddock.csv", "features_npz": "features.npz",
+    }
+    (out_dir / "provenance.json").write_text(json.dumps(meta, indent=1, default=str))
+    write_report(out_dir, sites, paddock_rows, features, meta, design, gdf, args.plot_radius_m, args.headland_m, farm)
+    log_fn(f"Wrote {len(sites)} sites across {sum(1 for p in paddock_meta if p['n_sites'] > 0)} paddocks -> {out_dir}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Self-test (synthetic fixture; no network)
+# --------------------------------------------------------------------------- #
+def selftest() -> int:
+    """Offline algorithm test on a synthetic 3-zone field (no external data)."""
+    from shapely.geometry import box
+
+    g = gpd.GeoDataFrame(
+        {"field": ["test_field"], "farm": ["selftest"]},
+        geometry=[box(0, 0, 1200, 1200)],
+        crs=GRID_CRS,
+    )
+    grid = make_grid(g, res_m=10, pad_m=50)
+    idx, names = rasterize_fields(g, grid, "field")
+    interior = rasterize_eroded(g, grid, 40) > 0
+    yy, xx = np.mgrid[0 : grid.height, 0 : grid.width]
+    x = xx * 10.0
+    y = (grid.height - yy) * 10.0
+    zone = np.where(x < 400, 0, np.where(x < 800, 1, 2))
+    base = np.where(zone == 0, 0.25, np.where(zone == 1, 0.50, 0.75)).astype("float32")
+    rng = np.random.default_rng(0)
+    noise = rng.normal(0, 0.01, base.shape).astype("float32")
+    features = {
+        "ndvi_median": base + noise,
+        "ndvi_p10": base - 0.08 + noise,
+        "ndvi_p90": base + 0.08 + noise,
+        "ndvi_cv": (1.0 - base) * 0.5 + noise,
+        "barest_blue": (1.0 - base) * 0.2 + 0.05 + noise,
+        "bare_bsi": (0.5 - base) * 0.5 + noise,
+        "clay": (base * 30).astype("float32") + noise * 100,
+        "sand": (90 - base * 30).astype("float32") + noise * 100,
+        "soc": (base * 3).astype("float32") + noise,
+        "ph": (6.5 - base * 1.0).astype("float32") + noise,
+        "cec": (base * 15).astype("float32") + noise * 10,
+    }
+    X, design = assemble_design(features, interior)
+    rows, k = choose_k(X[np.random.default_rng(0).choice(len(X), size=min(20000, len(X)), replace=False)], max_sites=5, min_silhouette=0.15)
+    assert k == 3, f"expected 3 strata from a 3-zone field, chose {k}: {rows}"
+    chosen, labels = pick_sites(features, design["z_arrays"], X, interior, idx, names, grid, k=k, separation_m=50)
+    assert len(chosen) == 3, f"expected 3 sites, got {len(chosen)}"
+    assert all(interior[s["row"], s["col"]] for s in chosen), "a site fell outside the interior mask"
+    xs = [s["x"] for s in chosen]
+    assert max(xs) - min(xs) > 500, "sites did not cover the three zones"
+
+    # dispersion rule: a homogeneous paddock gets one site, a variable large one gets more
+    zone_int = zone[interior]
+    X_h = X[zone_int == 0]
+    rows_h, k_h = choose_k(X_h, max_sites=5, rule="dispersion", dispersion_target=0.5, area_ha=8, ha_per_site=20)
+    rows_v, k_v = choose_k(X, max_sites=5, rule="dispersion", dispersion_target=0.5, area_ha=120, ha_per_site=20)
+    assert k_h == 1, f"homogeneous paddock should get 1 site, got {k_h}: {rows_h}"
+    assert k_v >= 3 and k_v > k_h, f"variable large paddock should get more sites, got {k_v}: {rows_v}"
+    print(f"selftest OK: silhouette k={k}, dispersion homogeneous k={k_h} / variable k={k_v}, sites={len(chosen)}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Select soil sampling sites from NDVI, barest-earth blue, soil and yield data.")
+    sub = p.add_subparsers(dest="command")
+    s = sub.add_parser("select", help="run the selection workflow")
+    s.add_argument("--boundaries", required=True, help="field boundary file (GeoJSON/GPKG/shapefile)")
+    s.add_argument("--out", required=True, help="output directory (outside git)")
+    s.add_argument("--country", default=None, help="ISO country code override (default: boundary 'country' property, else US)")
+    s.add_argument("--farm", default=None)
+    s.add_argument("--name-column", default="field")
+    s.add_argument("--start", default="2021-05-01", help="NDVI series start (default WA growing season)")
+    s.add_argument("--end", default="2025-10-31")
+    s.add_argument("--max-cloud", type=float, default=40.0)
+    s.add_argument("--min-obs", type=int, default=5)
+    s.add_argument("--threads", type=int, default=8)
+    s.add_argument("--res-m", type=float, default=10.0)
+    s.add_argument("--strata-res-m", type=float, default=40.0, help="block size for clustering support (default 40 m)")
+    s.add_argument("--min-area-ha", type=float, default=5.0, help="drop paddocks smaller than this (default 5 ha; feedlots)")
+    s.add_argument("--headland-m", type=float, default=20.0)
+    s.add_argument("--plot-radius-m", type=float, default=20.0)
+    s.add_argument("--site-separation-m", type=float, default=250.0, help="cap on site spacing inside a paddock (m)")
+    s.add_argument("--k-rule", choices=["dispersion", "silhouette"], default="dispersion",
+                   help="dispersion: within-stratum RMS target + area floor (default); silhouette: legacy rule")
+    s.add_argument("--dispersion-target", type=float, default=None,
+                   help="within-stratum RMS target in weighted z units (default: farm median paddock dispersion)")
+    s.add_argument("--ha-per-site", type=float, default=30.0, help="area floor: at least one site per this many paddock ha")
+    s.add_argument("--min-silhouette", type=float, default=0.18)
+    s.add_argument("--min-var-explained", type=float, default=0.45, help="variance-explained target for the legacy silhouette rule")
+    s.add_argument("--max-sites", type=int, default=5, help="max sites per paddock")
+    s.add_argument("--min-ha-per-site", type=float, default=2.0, help="cap sites per paddock at floor(interior_ha / this)")
+    s.add_argument("--n-sites", default="auto", help="'auto' (per-paddock variability) or a fixed integer 1..max-sites per paddock")
+    s.add_argument("--weights", default=None, help="JSON group weights, e.g. '{\"ndvi\":0.4,\"soil\":0.3}'")
+    s.add_argument("--barest-earth", choices=["auto", "dea", "none"], default="auto")
+    s.add_argument("--soil-source", choices=["auto", "slga", "soilgrids", "none"], default="auto")
+    s.add_argument("--yield-file", default=None, help="yield raster or vector (points/polygons with yield column)")
+    s.add_argument("--yield-column", default=None)
+    s.add_argument("--reuse-features", action="store_true", help="reuse features.npz from a previous run in --out")
+    s.add_argument("--quiet", action="store_true")
+    sub.add_parser("selftest", help="run the offline synthetic algorithm test")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "selftest":
+        return selftest()
+    if args.command in (None, "select"):
+        if args.command is None:
+            build_parser().print_help()
+            return 2
+        return run(args)
+    raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
