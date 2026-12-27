@@ -16,12 +16,6 @@ export DATA_PIPELINE_DATA_ROOT=/absolute/runtime/root
 "${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" \
   my-farm-advisor/data-pipeline/src/scripts/run_field_dashboard.py \
   --field ia-r3 --year 2021
-
-# Write the committed Assignment 3 example.
-"${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" \
-  my-farm-advisor/data-pipeline/src/scripts/run_field_dashboard.py \
-  --field ia-r3 --year 2021 \
-  --output reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png
 ```
 
 A healthy `ia-r3` / 2021 run prints:

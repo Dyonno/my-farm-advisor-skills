@@ -96,9 +96,6 @@ ${DATA_PIPELINE_DATA_ROOT}/data-pipeline/dashboards/field-year-dashboard/<field>
 └── manifest.json          # inputs, scene hashes, thresholds, totals, limitations
 ```
 
-The committed Assignment 3 example is
-[`reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png`](../../../reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png).
-
 ## Rerun
 
 From the repository root, with the runtime configured:
@@ -115,12 +112,6 @@ export DATA_PIPELINE_DATA_ROOT=/absolute/runtime/root
 "${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" \
   my-farm-advisor/data-pipeline/src/scripts/run_field_dashboard.py \
   --field ia-r3 --year 2021
-
-# Write the committed example path directly.
-"${DATA_PIPELINE_DATA_ROOT}/data-pipeline/.venv/bin/python" \
-  my-farm-advisor/data-pipeline/src/scripts/run_field_dashboard.py \
-  --field ia-r3 --year 2021 \
-  --output reports/assignment-3-field-dashboard/ia-r3_2021_dashboard.png
 ```
 
 Thresholds, season mode, GDD base/cap, chart density, DPI, and the maximum PNG
