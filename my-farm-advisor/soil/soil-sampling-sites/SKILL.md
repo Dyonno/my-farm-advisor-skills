@@ -6,7 +6,7 @@ description: >
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.2.1"
+  version: "1.3.0"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -56,7 +56,7 @@ Outputs stay outside Git (the `--out` directory); nothing is written into the sk
 | Input | Required | Notes |
 |---|---|---|
 | Field boundaries | yes | GeoJSON/GPKG/shapefile polygon layer, any CRS. `field` (or `--name-column`) names paddocks; `field_id` disambiguates duplicate names; `country` drives soil routing. |
-| Yield | no | Raster or vector points/polygons with a numeric yield column (`--yield-file`, `--yield-column`). kg/ha is auto-converted to t/ha. Above the chat attachment limit, ask for a 10 m GeoTIFF, a slim zipped CSV/GPKG (`field_id`, x/y, yield), a download URL, or a workspace path; verify the archive is complete before parsing. |
+| Yield | no | `--yield-dir` = folder of per-paddock-year Deere harvest shapefiles + metadata JSON (join `FieldId` = `field_id`; cleaned, 10 m cell means, per paddock-year-crop z averaged into a multi-year relative yield index). Or `--yield-file`/`--yield-column` for one raster/vector layer (kg/ha auto-converts to t/ha). Schema, cleaning thresholds and normalisation: [references/deere-harvest-archive.md](references/deere-harvest-archive.md). Above the chat attachment limit, ask for a 10 m GeoTIFF, a slim zipped CSV/GPKG, a download URL, or a workspace path; poll the file size and `unzip -t` before parsing. |
 | Weights | no | `--weights '{"ndvi":0.35,"barest":0.2,"soil":0.25,"yield":0.2}'` overrides group weights. |
 | Sites per paddock | no | `--max-sites` (default 5) caps the count; `--ha-per-site` (default 30 ha) is the area floor; `--dispersion-target` (default: farm median paddock dispersion) sets the variability target; `--n-sites N` forces a fixed count; `--min-ha-per-site` (default 2 ha interior) caps tiny paddocks; `--k-rule silhouette` restores the legacy rule. |
 
@@ -69,7 +69,7 @@ Outputs stay outside Git (the `--out` directory); nothing is written into the sk
 | `paddock_summary.csv` | One row per paddock: area, interior area, **n_sites**, dispersion before/after, `k_dispersion`, `k_area`, variance explained, silhouette, closest site to boundary. |
 | `k_selection_by_paddock.csv` | Full k diagnostics per paddock (k = 1..max), so every count is auditable. |
 | `map_sites.png` | Feature maps + "sites per paddock" choropleth with the sites. |
-| `features/*.tif` | 10 m feature grids (NDVI metrics, barest blue, BSI, soil, yield). |
+| `features/*.tif` | 10 m feature grids (NDVI metrics, barest blue, BSI, soil, yield — relative yield index when `--yield-dir`). |
 | `report.md` | Per-paddock table, sites table, data sources, caveats, sampling protocol. |
 | `provenance.json` | Sources, scene ids, soil URLs/DOIs, parameters, weights, k rows. |
 | `features.npz` | Feature cache for `--reuse-features` reruns. |
@@ -82,7 +82,9 @@ cloud-masked (SCL) Sentinel-2 L2A growing-season series queried **per year** (Ma
 Barest-earth blue (DEA Sentinel-2 Barest Earth) plus a Bare Soil Index carry the bare-soil
 colour signal; DEA coverage gaps are filled from a Sentinel-2 bottom-quartile-NDVI blue
 composite. Soil comes from SLGA/ASF (AU) or SoilGrids (elsewhere), depth-weighted to 0-10 cm;
-optional yield is resampled to the grid. Features are robustly standardised (median/IQR,
+optional yield is either a Deere harvest directory (cleaned 0<yield≤15 t/ha, 10 m cell means,
+per paddock-year-crop z averaged across seasons → relative yield index) or one raster/vector layer
+resampled to the grid. Features are robustly standardised (median/IQR over finite values,
 clipped ±3.5), weighted, and, **for each paddock independently**, clustered with k-means on
 40 m block means for k = 1..`k_cap`. Dispersion is the RMS distance to the cluster centroid in
 weighted z units. k is the smallest value that brings within-stratum dispersion down to the
@@ -102,10 +104,16 @@ and at least `headland_m + plot_radius_m` from the fence.
   can score a high silhouette at k=2 while a small noisy paddock needs k=5 to reach a 45%
   variance bar — inverting the count. The dispersion rule compares absolute variability on the
   same scale and the legacy rule is only for continuity (`--k-rule silhouette`).
+- **Yield is partial and re-weighted per paddock.** Only paddocks with finite yield on ≥80% of
+  their interior get the yield group (weight 0.20). Paddocks without yield re-normalise the
+  NDVI/barest/soil weights (0.4375/0.25/0.3125) in `paddock_design` instead of receiving a
+  neutral yield vote; `provenance.json` records the groups used per paddock.
 - **Gate before delivery.** Check the allocation against paddock size *and* dispersion: if a
   large, high-dispersion paddock receives fewer sites than a small, low-dispersion one, the k
   criterion is mis-specified. Reject the run, switch to the dispersion rule, and report the
   before/after counts rather than defending the model.
+- **Single-season paddocks.** Yield history ranges 1-5 seasons; paddocks with only one harvest
+  have a noisier yield index — flag them in reporting or lower the yield group weight.
 - **Area cap.** k is capped at `floor(interior_ha / --min-ha-per-site)` so a 2 ha interior
   cannot get 5 sites.
 - **Spacing** inside a paddock is `min(--site-separation-m, 0.7·sqrt(interior_ha·10000/k))`,
@@ -128,7 +136,10 @@ and at least `headland_m + plot_radius_m` from the fence.
   archives, and never parse an incomplete file.
 - Soil (AU): SLGA/ASF v2 via the keyless CSIRO DAP mirror (`australia-soil`).
 - Soil (other): SoilGrids 250 m (`soilgrids-global`).
-- Yield: user-supplied (no public field-level yield source is invented).
+- Yield: user-supplied (no public field-level yield source is invented). `--yield-dir` reads a
+  John Deere harvest archive into a multi-year relative index; `--yield-file` accepts one
+  raster/vector layer. Schema, cleaning thresholds and normalisation:
+  [references/deere-harvest-archive.md](references/deere-harvest-archive.md).
 
 ## Validation
 

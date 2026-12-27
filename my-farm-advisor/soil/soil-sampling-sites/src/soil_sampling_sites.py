@@ -892,6 +892,199 @@ def fetch_yield(
     return {"yield": arr.astype("float32")}, meta
 
 
+def fetch_yield_dir(
+    yield_dir: str | Path,
+    grid: Grid,
+    gdf_fields: gpd.GeoDataFrame,
+    field_idx: np.ndarray,
+    interior: np.ndarray,
+    *,
+    max_t_ha: float = 15.0,
+    fill_m: float = 30.0,
+    min_coverage: float = 0.8,
+    log_fn=log,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Multi-year John Deere harvest directory -> multi-year relative yield index.
+
+    Expects per-paddock ``.shp`` files with a sidecar Deere metadata JSON that
+    carries ``FieldId`` (matches the boundary ``field_id``), ``CropSeason`` and
+    ``CropName``. For each paddock and season (and crop, where a paddock-year
+    has more than one crop):
+
+      * keep points with 0 < VRYIELDMAS <= max_t_ha (drops header zeros and
+        sensor-glitch spikes);
+      * aggregate valid points to 10 m cells (mean);
+      * z-score cells within that paddock-year-crop (median/IQR, clip ±3.5).
+
+    The feature is the equal-weight mean z across available seasons: a relative
+    within-paddock yield index (~0 mean), not t/ha. Paddocks with coverage below
+    ``min_coverage`` of their interior get NaN (and are handled per-paddock in
+    the feature design).
+    """
+    import pyogrio
+    from pyproj import Transformer
+
+    ydir = Path(yield_dir)
+    files = sorted(ydir.rglob("*.shp"))
+    if not files:
+        raise RuntimeError(f"no .shp files under {ydir}")
+    id_to_idx = {str(v): i + 1 for i, v in enumerate(gdf_fields["field_id"])}
+    recs = []
+    skipped = []
+    for shp in files:
+        js = sorted(shp.parent.glob(shp.stem + "*.json"))
+        meta: dict[str, Any] = {}
+        if js:
+            try:
+                meta = json.loads(js[0].read_text())
+            except Exception:
+                meta = {}
+        fid = str(meta.get("FieldId", ""))
+        season = meta.get("CropSeason")
+        if fid not in id_to_idx or season is None:
+            skipped.append(shp.name)
+            continue
+        recs.append({
+            "shp": shp,
+            "fid": id_to_idx[fid],
+            "field_id": fid,
+            "season": int(season),
+            "crop": str(meta.get("CropName") or "unknown"),
+        })
+    if not recs:
+        raise RuntimeError("no yield shapefiles matched the boundary field_ids")
+
+    by_fid: dict[int, list[dict[str, Any]]] = {}
+    for r in recs:
+        by_fid.setdefault(r["fid"], []).append(r)
+
+    feats = {"yield": np.full(grid.shape(), np.nan, dtype="float32")}
+    stats: dict[str, Any] = {}
+    tr = Transformer.from_crs("EPSG:4326", grid.crs, always_xy=True)
+    gx0, gy_bottom, gx1, gy_top = grid.bounds
+
+    for fid, items in sorted(by_fid.items()):
+        mask_f = interior & (field_idx == fid)
+        npx = int(mask_f.sum())
+        if npx == 0:
+            continue
+        name = str(gdf_fields["field"].iloc[fid - 1]) if "field" in gdf_fields.columns else f"field_{fid}"
+        acc = np.zeros(grid.shape(), dtype="float32")
+        acc_n = np.zeros(grid.shape(), dtype="int16")
+        n_points_total = 0
+        n_points_valid = 0
+        seasons_info: dict[str, Any] = {}
+        season_crops: dict[str, list[str]] = {}
+
+        for season in sorted({it["season"] for it in items}):
+            season_items = [it for it in items if it["season"] == season]
+            crops = sorted({it["crop"] for it in season_items})
+            season_crops[str(season)] = crops
+            season_cells = []
+            crops_info: dict[str, Any] = {}
+            for crop in crops:
+                parts = []
+                for it in [i for i in season_items if i["crop"] == crop]:
+                    df = pyogrio.read_dataframe(it["shp"], columns=["VRYIELDMAS"])
+                    if len(df) == 0:
+                        continue
+                    y = df["VRYIELDMAS"].to_numpy(dtype="float64")
+                    x = df.geometry.x.to_numpy(dtype="float64")
+                    yy = df.geometry.y.to_numpy(dtype="float64")
+                    n_points_total += int(len(y))
+                    Xt, Yt = tr.transform(x, yy)
+                    valid = (
+                        np.isfinite(y) & (y > 0) & (y <= max_t_ha)
+                        & (Xt >= gx0) & (Xt <= gx1) & (Yt >= gy_bottom) & (Yt <= gy_top)
+                    )
+                    if not valid.any():
+                        continue
+                    n_points_valid += int(valid.sum())
+                    row = np.floor((grid.transform.f - Yt[valid]) / grid.res).astype(int)
+                    col = np.floor((Xt[valid] - grid.transform.c) / grid.res).astype(int)
+                    ok = (row >= 0) & (row < grid.height) & (col >= 0) & (col < grid.width)
+                    parts.append(pd.DataFrame({"row": row[ok], "col": col[ok], "y": y[valid][ok]}))
+                if not parts:
+                    crops_info[crop] = {"cells": 0, "median_t_ha": None}
+                    continue
+                g = pd.concat(parts, ignore_index=True).groupby(["row", "col"], as_index=False)["y"].mean()
+                g = g.loc[mask_f[g["row"].to_numpy(), g["col"].to_numpy()]]
+                if len(g) < 4:
+                    crops_info[crop] = {"cells": int(len(g)), "median_t_ha": None}
+                    continue
+                vals = g["y"].to_numpy()
+                med = float(np.median(vals))
+                q25, q75 = np.percentile(vals, [25, 75])
+                iqr = float(q75 - q25) or (float(np.std(vals)) or 1.0)
+                z = np.clip((vals - med) / iqr, -3.5, 3.5)
+                g = g.assign(z=z)
+                crops_info[crop] = {"cells": int(len(g)), "median_t_ha": round(med, 2)}
+                season_cells.append(g[["row", "col", "z"]])
+            if season_cells:
+                sc = pd.concat(season_cells, ignore_index=True).groupby(["row", "col"], as_index=False)["z"].mean()
+                rr = sc["row"].to_numpy()
+                cc = sc["col"].to_numpy()
+                acc[rr, cc] += sc["z"].to_numpy(dtype="float32")
+                acc_n[rr, cc] += 1
+                seasons_info[str(season)] = {"n_cells": int(len(sc)), "n_obs": int(acc_n[rr, cc].max()), "crops": crops_info}
+            else:
+                seasons_info[str(season)] = {"n_cells": 0, "n_obs": 0, "crops": crops_info}
+
+        have = acc_n > 0
+        cov = float((have & mask_f).sum()) / max(1, npx)
+        used = cov >= min_coverage
+        filled = 0
+        if used:
+            vals = acc / np.maximum(acc_n, 1)
+            if fill_m and fill_m > 0:
+                miss = mask_f & ~have
+                if miss.any():
+                    rr, cc = np.nonzero(have & mask_f)
+                    if len(rr):
+                        tree = cKDTree(np.c_[cc, rr] * grid.res)
+                        q = np.argwhere(miss)
+                        dist, ind = tree.query(np.c_[q[:, 1], q[:, 0]] * grid.res, k=1)
+                        ok = dist <= fill_m
+                        vals[q[ok, 0], q[ok, 1]] = vals[rr[ind[ok]], cc[ind[ok]]]
+                        filled = int(ok.sum())
+            feats["yield"][mask_f] = vals[mask_f]
+        stats[str(gdf_fields["field_id"].iloc[fid - 1])] = {
+            "field": name,
+            "seasons": [int(s) for s in sorted(season_crops)],
+            "crops": season_crops,
+            "seasons_info": seasons_info,
+            "coverage": round(cov, 3),
+            "filled_cells": filled,
+            "used": used,
+            "n_points": n_points_total,
+            "n_points_valid": n_points_valid,
+        }
+        log_fn(f"  yield {name}: seasons {stats[str(gdf_fields['field_id'].iloc[fid - 1])]['seasons']}, "
+               f"coverage {cov:.0%}, points {n_points_valid}/{n_points_total}, used={used}")
+
+    n_used = sum(1 for s in stats.values() if s["used"])
+    meta = {
+        "source": "John Deere harvest shapefiles (multi-year directory)",
+        "path": str(ydir),
+        "feature_kind": "relative_yield_index",
+        "description": "mean within-paddock-year-crop z-score of 10 m cell yield across seasons (~0 mean, not t/ha)",
+        "cleaning": {"min_t_ha_exclusive": 0.0, "max_t_ha_inclusive": max_t_ha},
+        "aggregation": "10 m cell mean of valid VRYIELDMAS points",
+        "normalisation": "per paddock-year-crop z (median/IQR, clip ±3.5), equal-weight mean across seasons",
+        "min_coverage": min_coverage,
+        "fill_m": fill_m,
+        "paddocks_with_yield": n_used,
+        "paddocks_in_boundaries": int(len(gdf_fields)),
+        "skipped_files": skipped,
+        "field_stats": stats,
+        "features": ["yield"],
+    }
+    if n_used == 0:
+        raise RuntimeError("yield directory had no paddock with sufficient interior coverage")
+    log_fn(f"Yield: {n_used}/{len(gdf_fields)} paddocks used (relative index from {len(recs)} files)")
+    return feats, meta
+
+
 # --------------------------------------------------------------------------- #
 # Feature design, k choice, site selection
 # --------------------------------------------------------------------------- #
@@ -903,23 +1096,34 @@ def assemble_design(
     """Build the weighted, standardised design matrix for the masked pixels.
 
     Returns X with shape (n_mask, n_features) and metadata (feature order,
-    effective weights, physical values, z arrays on the full grid).
+    effective weights, physical values, z arrays on the full grid). Feature
+    statistics use only finite values inside ``mask`` (a feature with gaps must
+    not turn its z-array into all-NaN -> all-zero).
     """
     weights = dict(DEFAULT_GROUP_WEIGHTS)
     if group_weights:
         weights.update(group_weights)
     present: dict[str, list[str]] = {}
+    finite_frac: dict[str, float] = {}
+    nmask = max(1, int(mask.sum()))
     for grp, feats in FEATURE_GROUPS.items():
-        have = [f for f in feats if f in features and features[f] is not None and np.isfinite(features[f][mask]).sum() > 10]
+        have = []
+        for f in feats:
+            arr = features.get(f)
+            if arr is None:
+                continue
+            frac = float(np.isfinite(arr[mask]).mean())
+            if frac * nmask > 10 and frac >= 0.5:
+                have.append(f)
+                finite_frac[f] = frac
         if have:
             present[grp] = have
-            for f in have:
-                features.setdefault(f, None)
     total_w = sum(weights.get(g, 0.0) for g in present) or 1.0
     z_arrays: dict[str, np.ndarray] = {}
     eff_weights: dict[str, float] = {}
     cols = []
     names = []
+    scale: dict[str, dict[str, float]] = {}
     for grp, feats in present.items():
         gw = weights.get(grp, 0.0) / total_w
         if gw <= 0:
@@ -928,25 +1132,77 @@ def assemble_design(
         for f in feats:
             arr = features[f].astype("float32")
             vals = arr[mask]
+            vals = vals[np.isfinite(vals)]
             med = float(np.median(vals))
             q25, q75 = np.percentile(vals, [25, 75])
             iqr = float(q75 - q25) or (float(np.std(vals)) or 1.0)
-            z = (arr - med) / iqr
-            z = np.clip(z, -3.5, 3.5)
+            z = np.clip((arr - med) / iqr, -3.5, 3.5)
             z = np.where(np.isfinite(z), z, 0.0).astype("float32")
             w = gw * (FEATURE_GROUPS[grp][f] / sub_total)
             z_arrays[f] = z
             eff_weights[f] = w
             names.append(f)
             cols.append((np.sqrt(w) * z)[mask])
+            scale[f] = {"median": med, "iqr": iqr, "finite_fraction": round(finite_frac[f], 3)}
     X = np.column_stack(cols).astype("float32") if cols else np.zeros((int(mask.sum()), 0), dtype="float32")
     meta = {
         "feature_order": names,
         "effective_weights": eff_weights,
         "group_weights_used": {g: weights.get(g, 0.0) / total_w for g in present},
+        "group_weights_input": {g: float(weights.get(g, 0.0)) for g in FEATURE_GROUPS},
+        "group_features": present,
         "groups_present": list(present),
         "z_arrays": z_arrays,
-        "scale": {f: {"median": float(np.median(features[f][mask])), "iqr": float(np.percentile(features[f][mask], 75) - np.percentile(features[f][mask], 25))} for f in names},
+        "scale": scale,
+    }
+    return X, meta
+
+
+def paddock_design(
+    design_meta: dict[str, Any],
+    features: dict[str, np.ndarray],
+    mask_f: np.ndarray,
+    *,
+    min_coverage: float = 0.8,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Design matrix for one paddock, re-normalising group weights over the
+    groups actually available inside it.
+
+    A paddock without yield (coverage < min_coverage) keeps the other groups at
+    their original proportions (e.g. NDVI 0.44 / barest 0.25 / soil 0.31)
+    instead of receiving a neutral yield vote that would dilute the strata.
+    """
+    z_arrays = design_meta["z_arrays"]
+    gw_in = design_meta["group_weights_input"]
+    available: dict[str, list[str]] = {}
+    total = 0.0
+    for grp, feats in design_meta["group_features"].items():
+        ok = []
+        for f in feats:
+            arr = features.get(f)
+            if arr is None:
+                continue
+            if float(np.isfinite(arr[mask_f]).mean()) >= min_coverage:
+                ok.append(f)
+        if ok:
+            available[grp] = ok
+            total += gw_in.get(grp, 0.0)
+    total = total or 1.0
+    cols = []
+    names = []
+    eff: dict[str, float] = {}
+    for grp, feats in available.items():
+        sub_total = sum(FEATURE_GROUPS[grp][f] for f in feats)
+        for f in feats:
+            w = (gw_in.get(grp, 0.0) / total) * (FEATURE_GROUPS[grp][f] / sub_total)
+            cols.append((np.sqrt(w) * z_arrays[f])[mask_f])
+            names.append(f)
+            eff[f] = w
+    X = np.column_stack(cols).astype("float32") if cols else np.zeros((int(mask_f.sum()), 0), dtype="float32")
+    meta = {
+        "paddock_features": names,
+        "paddock_effective_weights": eff,
+        "paddock_group_weights_used": {g: gw_in.get(g, 0.0) / total for g in available},
     }
     return X, meta
 
@@ -1303,6 +1559,7 @@ def make_map(
     coverage: dict[str, float] | None = None,
     farm: str = "",
     has_yield: bool = False,
+    yield_title: str = "Yield (t/ha)",
 ) -> Path:
     import matplotlib
 
@@ -1323,7 +1580,7 @@ def make_map(
         ("soc", "SLGA organic carbon, 0-10 cm (%)", "Greens"),
         ("ph", "SLGA pH(CaCl2), 0-10 cm", "coolwarm"),
         ("cec", "SLGA CEC, 0-10 cm (meq/100g)", "PuBu"),
-        ("yield", "Yield (t/ha)", "YlGn"),
+        ("yield", yield_title, "YlGn"),
     ]:
         if f in features and features[f] is not None and np.isfinite(features[f]).sum() > 100:
             if coverage is not None and coverage.get(f, 1.0) < 0.95:
@@ -1444,6 +1701,10 @@ def write_report(
                  f"with its centre at least {headland_m + plot_radius_m:.0f} m inside the paddock boundary "
                  f"(headland {headland_m:.0f} m + plot radius). `stratum_share_pct` is the share of that paddock's interior "
                  f"in the site's stratum. `dist_to_boundary_m` is the measured distance from the site point to the paddock boundary.")
+    if (meta.get("yield") or {}).get("feature_kind") == "relative_yield_index":
+        lines.append("")
+        lines.append("The `yield` column in this table is the multi-year relative yield index (z units), not t/ha; "
+                     "raw t/ha medians by season are in `provenance.json` under `yield.field_stats`.")
     lines.append("")
     lines.append("## How the number of sites per paddock was chosen")
     lines.append("")
@@ -1483,7 +1744,15 @@ def write_report(
     soil = meta.get("soil", {})
     lines.append(f"- Soil: {soil.get('source', 'not used')} ({soil.get('depth', '')}); properties: {', '.join(soil.get('features', []))}")
     yl = meta.get("yield")
-    if yl:
+    if yl and yl.get("feature_kind") == "relative_yield_index":
+        cl = yl.get("cleaning", {})
+        lines.append(
+            f"- Yield: {yl.get('source')} — {yl.get('paddocks_with_yield')}/{yl.get('paddocks_in_boundaries')} paddocks with yield; "
+            f"cleaned to 0 < yield <= {cl.get('max_t_ha_inclusive')} t/ha; {yl.get('aggregation')}; "
+            f"{yl.get('normalisation')}. The `yield` feature is this **relative index (z)**, not t/ha. "
+            "Paddocks without yield re-normalise the NDVI/barest/soil group weights instead of receiving a neutral yield value."
+        )
+    elif yl:
         lines.append(f"- Yield: {yl.get('source')} ({yl.get('path')}); column {yl.get('column')}; {yl.get('unit_detected')}")
     else:
         lines.append("- Yield: **not supplied** — yield weight redistributed over the other groups; NDVI peak (p90) is a productivity proxy only.")
@@ -1497,7 +1766,17 @@ def write_report(
     lines.append("- Gridded soil layers (SLGA/ASF, SoilGrids) are model-derived estimates, not a soil survey; they stratify sampling, they do not replace lab results.")
     lines.append("- NDVI integrates crop/pasture history and management, not only soil; combine the strata with local knowledge (drainage, rock, old tracks, fertiliser history).")
     lines.append("- Barest-earth blue is a bare-soil reflectance composite (DEA Sentinel-2 Barest Earth, 2017-2020); atmospheric/illumination differences and residual stubble can affect it. Treat it as a relative within-paddock covariate.")
-    lines.append("- If yield was not supplied, the selection cannot balance yield zones; supply yield monitor data to enable the yield stratum.")
+    ylm = meta.get("yield")
+    if ylm and ylm.get("feature_kind") == "relative_yield_index":
+        lines.append(f"- Yield covers {ylm.get('paddocks_with_yield')} of {ylm.get('paddocks_in_boundaries')} paddocks; "
+                     "paddocks without yield were stratified on NDVI + barest-earth + soil only. The yield feature is a "
+                     "relative within-paddock index, so it does not carry crop-level t/ha differences between paddocks.")
+        lines.append("- Yield zero points and >15 t/ha spikes are removed; multi-crop paddock-years are normalised per crop; "
+                     "single-season paddocks rely on one harvest.")
+    elif ylm:
+        lines.append("- Yield was supplied as a single layer; check its date/units against the paddocks.")
+    else:
+        lines.append("- If yield was not supplied, the selection cannot balance yield zones; supply yield monitor data to enable the yield stratum.")
     lines.append("- Paddocks under `--min-area-ha` (default 5 ha; e.g. feedlots/holding paddocks) were not assigned sites.")
     lines.append("")
     lines.append("## Sampling protocol suggestion")
@@ -1628,7 +1907,16 @@ def run(args: argparse.Namespace) -> int:
             f_soil, m_soil = {}, {"source": "none"}
         features.update(f_soil)
         meta["soil"] = m_soil
-        if args.yield_file:
+        if args.yield_dir:
+            log_fn("Loading multi-year yield directory (Deere harvest shapefiles) ...")
+            f_y, m_y = fetch_yield_dir(
+                args.yield_dir, grid, gdf, field_idx, interior,
+                max_t_ha=args.yield_max_t_ha, fill_m=args.yield_fill_m,
+                min_coverage=args.yield_min_coverage, log_fn=log_fn,
+            )
+            features.update(f_y)
+            meta["yield"] = m_y
+        elif args.yield_file:
             log_fn("Loading yield layer ...")
             f_y, m_y = fetch_yield(args.yield_file, args.yield_column, grid, cache_dir, log_fn=log_fn)
             features.update(f_y)
@@ -1665,7 +1953,7 @@ def run(args: argparse.Namespace) -> int:
         if npx < max(16, block_px * block_px):
             log_fn(f"  {field_names[fid - 1]}: interior too small ({npx} px) — skipped")
             continue
-        X_f = X[fids_all == fid]
+        X_f, pd_design = paddock_design(design, features, mask_f)
         bkeys, Xb = block_means(X_f, block_keys(mask_f, grid, block_px)[0])
         centered = Xb - Xb.mean(axis=0)
         rms1 = float(np.sqrt(np.mean(np.sum(centered * centered, axis=1))))
@@ -1673,6 +1961,7 @@ def run(args: argparse.Namespace) -> int:
             "mask": mask_f,
             "X": X_f,
             "Xb": Xb,
+            "design_meta": pd_design,
             "npx": npx,
             "interior_ha": npx * args.res_m * args.res_m / 1e4,
             "name": field_names[fid - 1],
@@ -1704,8 +1993,7 @@ def run(args: argparse.Namespace) -> int:
         if str(args.n_sites) != "auto":
             k_f = min(int(args.n_sites), k_cap)
         else:
-            keys_f = block_keys(mask_f, grid, block_px)[0]
-            bkeys, Xb = block_means(X_f, keys_f)
+            Xb = pd["Xb"]
             if len(Xb) < 2:
                 k_f = 1
             else:
@@ -1754,6 +2042,8 @@ def run(args: argparse.Namespace) -> int:
             "variance_explained": kchosen.get("variance_explained"),
             "silhouette": kchosen.get("silhouette"),
             "area_capped": area_capped,
+            "groups_used": list(pd["design_meta"]["paddock_group_weights_used"].keys()),
+            "yield_used": "yield" in pd["design_meta"]["paddock_features"],
         })
         log_fn(f"  {name}: {len(chosen_f)} site(s) — rms {rms1:.2f}->{_fmt(kchosen.get('rms'), 2)} (target {disp_target:.2f}), "
                f"k_var={k_var}, k_area={k_area}, area {area_ha:.0f} ha, interior {interior_ha:.0f} ha, spacing {sep:.0f} m")
@@ -1765,8 +2055,10 @@ def run(args: argparse.Namespace) -> int:
 
     coverage = {k: float(np.isfinite(v[interior]).mean()) for k, v in features.items() if v is not None}
     meta["feature_coverage_in_interior"] = {k: round(v, 3) for k, v in coverage.items()}
+    yl_meta = meta.get("yield") or {}
+    y_title = "Relative yield index (multi-year z)" if yl_meta.get("feature_kind") == "relative_yield_index" else "Yield (t/ha)"
     png = make_map(features, all_chosen, gdf, grid, out_dir, args.plot_radius_m, paddock_meta,
-                   coverage=coverage, farm=farm, has_yield=meta.get("yield") is not None)
+                   coverage=coverage, farm=farm, has_yield=meta.get("yield") is not None, yield_title=y_title)
 
     meta["design"] = {k: v for k, v in design.items() if k != "z_arrays"}
     meta["selection"] = {
@@ -1783,7 +2075,8 @@ def run(args: argparse.Namespace) -> int:
         "site_separation_m_cap": args.site_separation_m,
         "k_selection_rows": k_rows,
         "paddock_summary": paddock_rows,
-        "note": "Each paddock is clustered independently; k tracks that paddock's absolute dispersion and area.",
+        "note": "Each paddock is clustered independently; k tracks that paddock's absolute dispersion and area; group weights renormalise per paddock when yield is absent.",
+        "paddock_design": {m["field_id"]: {"groups_used": m.get("groups_used"), "yield_used": m.get("yield_used")} for m in paddock_meta},
     }
     meta["effective_site_separation_m"] = round(float(np.median(seps)), 1) if seps else None
     meta["sites"] = sites.drop(columns="geometry").to_dict(orient="records")
@@ -1891,6 +2184,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--soil-source", choices=["auto", "slga", "soilgrids", "none"], default="auto")
     s.add_argument("--yield-file", default=None, help="yield raster or vector (points/polygons with yield column)")
     s.add_argument("--yield-column", default=None)
+    s.add_argument("--yield-dir", default=None,
+                   help="directory of Deere harvest shapefiles (+ sidecar metadata JSON); builds a multi-year relative yield index")
+    s.add_argument("--yield-max-t-ha", type=float, default=15.0, help="drop yield points above this (glitch filter)")
+    s.add_argument("--yield-min-coverage", type=float, default=0.8, help="min fraction of paddock interior with yield to use it")
+    s.add_argument("--yield-fill-m", type=float, default=30.0, help="fill yield cell gaps up to this distance inside the paddock")
     s.add_argument("--reuse-features", action="store_true", help="reuse features.npz from a previous run in --out")
     s.add_argument("--quiet", action="store_true")
     sub.add_parser("selftest", help="run the offline synthetic algorithm test")

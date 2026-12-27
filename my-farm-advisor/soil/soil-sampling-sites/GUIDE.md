@@ -86,14 +86,32 @@ the lab result remains the evidence.
 - Country routing follows [../soil-routing.md](../soil-routing.md): boundary `country` property,
   `--country` override, else US per contract with a warning. Never fill across borders.
 
-### 5. Yield (optional)
+### 5. Yield (optional, two input modes)
 
-- Raster: read/reproject onto the grid, masked.
-- Vector: point or polygon layer; polygon values use representative points; points on the same
-  10 m cell are averaged, then nearest-neighbour filled up to 80 m to bridge gaps.
-- Units: median > 2500 is treated as kg/ha and converted to t/ha; otherwise assumed t/ha.
-- Without yield the yield group weight is re-normalised across the remaining groups and the
-  report says so. NDVI p90 is a *productivity proxy*, not yield; do not present it as yield.
+**Single layer** (`--yield-file`, `--yield-column`): raster read/reprojected onto the grid, or a
+vector point/polygon layer (polygon values use representative points; points on the same 10 m
+cell are averaged, then nearest-neighbour filled up to 80 m). Units: median > 2500 is treated as
+kg/ha and converted to t/ha; otherwise assumed t/ha.
+
+**Multi-year Deere harvest directory** (`--yield-dir`): folder of per-paddock-year point
+shapefiles with sidecar metadata JSON (join `FieldId` = boundary `field_id`; schema/cleaning
+facts in [references/deere-harvest-archive.md](references/deere-harvest-archive.md)). Per
+paddock:
+
+- merge all files for a paddock-year (a paddock-year can hold two crops);
+- keep points with `0 < VRYIELDMAS <= --yield-max-t-ha` (default 15 t/ha; removes header zeros
+  and glitch spikes);
+- aggregate valid points to 10 m cell means, restricted to the paddock interior;
+- z-score cells within paddock-year-crop (`median`/`IQR`, clip ±3.5);
+- average the season z-scores per pixel → **relative yield index** (mean ≈ 0, not t/ha);
+- fill interior cell gaps up to `--yield-fill-m` (default 30 m) by nearest cell;
+- the paddock uses the yield group only if finite yield covers at least `--yield-min-coverage`
+  (default 0.8) of its interior; otherwise its yield feature stays NaN.
+
+Raw t/ha medians by season/crop are kept in `provenance.json` (`yield.field_stats`) for
+reporting. A paddock without yield re-normalises the NDVI/barest/soil group weights for that
+paddock (see §6) — it never gets a neutral yield vote. NDVI p90 remains a *productivity proxy*,
+not yield; do not present it as yield.
 
 ### 6. Feature design and weights
 
@@ -103,7 +121,14 @@ the lab result remains the evidence.
 - Each feature is robustly standardised **over the whole farm's interior pixels**
   (`z = (x − median) / IQR`), winsorised to ±3.5, NaN→0, then multiplied by `sqrt(weight)` so
   squared Euclidean distance equals weighted squared z-distance. Farm-wide standardisation (not
-  per-paddock) preserves the relative size of each feature's within-paddock variation.
+  per-paddock) preserves the relative size of each feature's within-paddock variation. Feature
+  statistics use **finite values only**: a feature with gaps must not poison its own median/IQR
+  (that once turned BSI's z-array into all zeros).
+- Group weights are re-normalised **per paddock** over the groups actually available there
+  (`paddock_design`): a paddock without yield uses NDVI 0.4375 / barest 0.25 / soil 0.3125 (the
+  0.80 of weight that has data) while a paddock with yield uses 0.35 / 0.20 / 0.25 / 0.20.
+  The z arrays stay farm-wide; only the weights change, so variance stays on one scale. A
+  paddock's used groups are recorded in `provenance.json` (`selection.paddock_design`).
 
 ### 7. Per-paddock stratification (count = 1..max_sites)
 
@@ -165,6 +190,8 @@ n_sites_in_paddock, site_in_paddock, stratum_share_pct, plot_radius_m, dist_to_b
 constraints_relaxed, lon, lat` plus one column per feature (`ndvi_median`, `ndvi_p10`, `ndvi_p90`,
 `ndvi_cv`, `barest_blue`, `bare_bsi`, `clay`, `sand`, `soc`, `ph`, `cec`, and `yield` when
 supplied). `stratum_share_pct` is the share of that paddock's interior in the site's stratum.
+When `--yield-dir` is used the `yield` column is the multi-year relative index (z units); when
+`--yield-file` is used it is physical t/ha.
 
 `paddock_summary.csv` columns: `field, field_id, area_ha, interior_ha, n_sites, rms1,
 rms_chosen, k_dispersion, k_area, variance_explained, silhouette, min_site_boundary_dist_m`.
@@ -185,6 +212,8 @@ parameters.
    0-1; growing-season median NDVI on a cropped WA paddock typically 0.2-0.5).
 5. `map_sites.png` panels are not blank and the "sites per paddock" legend spans 1-5.
 6. `provenance.json` scene count > 0, soil URLs/DOIs present, gap-fill coverage recorded.
+7. With `--yield-dir`: sites in yield paddocks have finite `yield`; yield-less paddocks show
+   `yield_used: false` in `provenance.json`; `yield.field_stats` carries the raw season medians.
 
 ## Gotchas learned in development
 
@@ -212,6 +241,14 @@ parameters.
 - **Dispersion must be measured on the same support as the clustering** — pixel-level RMS and
   40 m block-mean RMS differ by ~20%; mixing them makes the target and `rms_k` inconsistent.
   Pass 1 of the run computes `rms_1` on block means, the same Xb used for k-means.
+- **Yield is a Python keyword** — in analysis scripts read the column as `sites["yield"]`, never
+  `sites.yield` (SyntaxError).
+- **Join Deere harvest files on `FieldId`, never paddock name** (the boundary file has duplicate
+  paddock names: two Triangle, two Ram, two Lost). A paddock-year may hold two crops; normalise
+  within paddock-year-crop. Yield covers a subset of paddocks — re-weight per paddock, don't
+  zero-fill.
+- **Raw t/ha is not a within-farm covariate** — canola and barley differ ~2× and seasons differ;
+  use the per-paddock-year-crop z index and keep raw t/ha for reporting.
 - **Do not delete the cache dir mid-run**: NDVI `.npy` files and the barest-earth tile index are
   the resumable state.
 
@@ -222,6 +259,7 @@ Typical WA wheatbelt farm (~2,000 ha, 40 paddocks) at 10 m:
 - Barest-earth tile index (first run only): ~2-3 min for 544 tile headers.
 - S2 bare-soil blue gap fill: ~2-4 min (99 B02 reads + per-pixel bottom-quartile composite).
 - SLGA clips: ~10 s per property/depth (10 clips).
+- Yield directory (78 shapefiles, 2.75 M points): ~30 s (read, clean, 10 m cell means, multi-year index).
 - Per-paddock k-means + site pick: ~1-2 min for 40 paddocks.
 - Maps + report: seconds.
 
