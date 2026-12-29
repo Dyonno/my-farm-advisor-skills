@@ -2052,6 +2052,11 @@ def write_report(
     lines.append("- Gridded soil layers (SLGA/ASF, SoilGrids) are model-derived estimates, not a soil survey; they stratify sampling, they do not replace lab results.")
     lines.append("- NDVI integrates crop/pasture history and management, not only soil; combine the strata with local knowledge (drainage, rock, old tracks, fertiliser history).")
     lines.append("- Barest-earth blue is a bare-soil reflectance composite (DEA Sentinel-2 Barest Earth, 2017-2020); atmospheric/illumination differences and residual stubble can affect it. Treat it as a relative within-paddock covariate.")
+    be_rep = (meta.get("barest") or {}).get("replaced_fields")
+    if be_rep:
+        lines.append(f"- Barest earth was replaced by the recent Sentinel-2 bare-soil blue composite (level-matched to DEA) in "
+                     + ", ".join(be_rep.get("fields", [])) + "; BSI was dropped there. These paddocks were under tree plantation "
+                     "when the DEA composite was built, so its surface reflectance no longer represents the current cropped soil.")
     ylm = meta.get("yield")
     if ylm and ylm.get("feature_kind") == "relative_yield_index":
         lines.append(f"- Yield covers {ylm.get('paddocks_with_yield')} of {ylm.get('paddocks_in_boundaries')} paddocks; "
@@ -2401,6 +2406,39 @@ def run(args: argparse.Namespace) -> int:
                     features["barest_blue"] = s2_blue.astype("float32")
                     meta["barest"] = {**m_s2b, "gap_fill": {"coverage_after": round(float(np.isfinite(s2_blue[interior]).mean()), 3)}}
                     log_fn(f"  using Sentinel-2 bare-soil blue composite (coverage {meta['barest']['gap_fill']['coverage_after']:.1%})")
+        if getattr(args, "barest_replace_fields", None):
+            rep_names = [x.strip() for x in str(args.barest_replace_fields).split(",") if x.strip()]
+            rep_fids = []
+            for i in range(len(gdf)):
+                if str(gdf["field_id"].iloc[i]) in rep_names or str(gdf["field"].iloc[i]) in rep_names:
+                    rep_fids.append(i + 1)
+            if rep_fids:
+                log_fn(f"Replacing barest earth in {len(rep_fids)} paddock(s) with recent Sentinel-2 bare-soil composite ...")
+                s2b, m_s2b = fetch_s2_bare_blue(grid, bbox_wgs, args.start, args.end, cache_dir,
+                                                max_cloud=args.max_cloud, threads=args.threads, log_fn=log_fn)
+                old = features.get("barest_blue")
+                fld_mask = np.isin(field_idx, rep_fids)
+                if old is not None and s2b is not None:
+                    ov = np.isfinite(old) & np.isfinite(s2b) & interior & ~fld_mask
+                    gain, offset = 1.0, 0.0
+                    if ov.sum() > 1000:
+                        smed = float(np.median(s2b[ov])); siqr = float(np.percentile(s2b[ov], 75) - np.percentile(s2b[ov], 25))
+                        dmed = float(np.median(old[ov])); diqr = float(np.percentile(old[ov], 75) - np.percentile(old[ov], 25))
+                        if siqr > 1e-6 and diqr > 1e-6:
+                            gain = diqr / siqr; offset = dmed - gain * smed
+                    s2_adj = (s2b * gain + offset).astype("float32")
+                    features["barest_blue"] = np.where(fld_mask & np.isfinite(s2_adj), s2_adj, old).astype("float32")
+                    if "bare_bsi" in features:
+                        features["bare_bsi"] = np.where(fld_mask, np.nan, features["bare_bsi"]).astype("float32")
+                    names_found = [str(gdf["field"].iloc[i]) for i in range(len(gdf)) if (i + 1) in rep_fids]
+                    meta.setdefault("barest", {})["replaced_fields"] = {
+                        "fields": names_found, "feature": "barest_blue",
+                        "method": "recent Sentinel-2 bottom-quartile-NDVI blue composite, level-matched to DEA",
+                        "gain": round(gain, 4), "offset": round(offset, 4), "bsi_dropped": True,
+                    }
+                    log_fn(f"  barest replaced in {names_found} (level-match gain={gain:.2f}, offset={offset:+.4f}; BSI dropped there)")
+            else:
+                log_fn(f"barest-replace-fields matched no paddock: {rep_names}")
         log_fn("Fetching soil grids ...")
         if country == "AU" and args.soil_source in ("auto", "slga"):
             f_soil, m_soil = fetch_slga(grid, tuple(bbox_wgs), cache_dir, log_fn=log_fn)
@@ -2732,6 +2770,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--n-sites", default="auto", help="'auto' (per-paddock variability) or a fixed integer 1..max-sites per paddock")
     s.add_argument("--weights", default=None, help="JSON group weights, e.g. '{\"ndvi\":0.4,\"soil\":0.3}'")
     s.add_argument("--barest-earth", choices=["auto", "dea", "none"], default="auto")
+    s.add_argument("--barest-replace-fields", default=None,
+                   help="comma-separated paddock names or field_ids whose barest-earth blue/BSI is replaced by the "
+                        "recent Sentinel-2 bare-soil composite (e.g. former plantation paddocks); BSI is dropped there")
     s.add_argument("--soil-source", choices=["auto", "slga", "soilgrids", "none"], default="auto")
     s.add_argument("--yield-file", default=None, help="yield raster or vector (points/polygons with yield column)")
     s.add_argument("--yield-column", default=None)

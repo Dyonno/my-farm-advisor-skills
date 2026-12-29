@@ -26,8 +26,7 @@ Expected artifacts in the output directory:
 - `cache/` (NDVI scene arrays, blue band, barest-earth tile index, SLGA clips) — reusable on rerun
 
 The run above (hybrid farm-wide design, 90-site budget, absolute layers, harvest DEM + CopDEM fill,
-NDVI 2022-2026) returned **90 sites across 40 paddocks** (1-6 per paddock: 15 paddocks ×1, 13 ×2,
-5 ×3, 3 ×4, 2 ×5, 2 ×6), all inside their paddock, ≥40 m from the boundary, ≥250 m apart. Design:
+NDVI 2022-2026) returned **90 sites across 40 paddocks** (1-6 per paddock: 16 paddocks ×1, 11 ×2, 5 ×3, 5 ×4, 1 ×5, 2 ×6), all inside their paddock, ≥40 m from the boundary, ≥250 m apart. Design:
 40 anchor sites (one per paddock) + 50 extra sites across 30 farm-wide absolute zones (10 zones
 ×1, 20 zones ×2). Terrain is absolute and complete: 21 paddocks from harvest Elevation, 19 filled
 from Copernicus GLO-30 (offset-matched +5.44 m; harvest DEM validated r = 0.9997, 0.48 m SD).

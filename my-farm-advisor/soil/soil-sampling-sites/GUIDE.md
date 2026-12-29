@@ -300,6 +300,9 @@ parameters.
   Pass 1 of the run computes `rms_1` on block means, the same Xb used for k-means.
 - **Duplicate paddock names are real** — the Burrandong boundary file has two `Triangle`, two
   `Ram`, two `Lost`. Join harvest files and DEM by `FieldId`/`field_id`, never by name.
+- **Barest-earth is a 2017-2020 snapshot**: paddocks that were plantation (or otherwise non-cropped) when the
+  DEA composite was built show non-soil reflectance. `--barest-replace-fields "A,B"` substitutes the
+  recent Sentinel-2 bare-soil blue composite (level-matched) and drops BSI there.
 - **Hybrid zones exclude yield** — it is partial (21/40) and within-paddock relative; including it would either drop
   paddocks or distort the zones. Yield still weights the per-paddock anchor and extra scores where present.
 - **Harvest elevation is GPS height, not a survey** — per-file offsets can reach ~20 m when a

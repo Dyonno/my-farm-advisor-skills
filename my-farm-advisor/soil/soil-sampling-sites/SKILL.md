@@ -1,8 +1,6 @@
 ---
 name: soil-sampling-sites
-description: >
-  Select 1-5 soil sampling sites per paddock from Sentinel-2 NDVI, barest-earth blue
-  reflectance, soil grids, and optional yield; within-paddock variability sets the count.
+description: "Select soil sampling sites: hybrid budget, absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
@@ -13,18 +11,20 @@ metadata:
 
 # Soil Sampling Site Selection
 
-_Pick 1-5 defensible soil-test sites **per paddock** from satellite, soil, and yield evidence._
+_Pick defensible soil-test sites from satellite, soil, yield and harvest-DEM evidence._
 
-This workflow answers "where and how many soil samples should I take in each paddock?".
-Each paddock is stratified **independently**: its own within-paddock variability drives how
-many sites it gets (1-5, capped by `--max-sites`), and the sites are placed inside that
-paddock. It does not prescribe fertiliser rates or replace a soil test — it builds a
-stratification from the layers you have (NDVI, bare-soil reflectance, soil grids, harvest
-yield) and returns the sites with a written rationale and provenance.
+Default design is a **hybrid farm-wide budget**: one anchor site per paddock (the paddock
+baseline) plus extra sites allocated across farm-wide **absolute** zones (NDVI, barest-earth,
+soil, elevation, slope), ~90 sites total. Per-paddock counts are an outcome, not a cap. One
+site per stratum per paddock is the legacy `--design per_paddock` option (`--max-sites`, 1-5).
+It does not prescribe fertiliser rates or replace a soil test — it builds a sampling design
+from your layers and returns sites with rationale and provenance.
 
 ## Start here
 
-- Read [GUIDE.md](GUIDE.md) for the method, data sources, and output schema.
+- Read [GUIDE.md](GUIDE.md) for the method, data sources, and output schema. GUIDE's opening
+  paragraph and §6 first weight bullet still quote the legacy per-paddock defaults; this SKILL
+  and [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md) are current.
 - Read [AGENTS.md](AGENTS.md) for local edit rules.
 - Before reviewing whether the sites can support **zone means or a soil map**, load the
   `precision-agriculture` skill (Bryce, *PA in Practice III*, GRDC 2024) and follow
@@ -64,6 +64,7 @@ Dependencies: `pip install numpy pandas geopandas shapely rasterio pyproj scikit
 |---|---|---|
 | Field boundaries | yes | GeoJSON/GPKG/shapefile polygon layer, any CRS. `field` (or `--name-column`) names paddocks; `field_id` disambiguates duplicate names; `country` drives soil routing. |
 | Yield | no | `--yield-dir` = folder of per-paddock-year Deere harvest shapefiles + metadata JSON (join `FieldId` = `field_id`; cleaned, 10 m cell means, per paddock-year-crop z averaged into a multi-year relative yield index). Or `--yield-file`/`--yield-column` for one raster/vector layer (kg/ha auto-converts to t/ha). Use `--skip-yield` (with `--reuse-features`) to produce a matched no-yield baseline from the same feature stack. Schema, cleaning thresholds and normalisation: [references/deere-harvest-archive.md](references/deere-harvest-archive.md). Above the chat attachment limit, ask for a 10 m GeoTIFF, a slim zipped CSV/GPKG, a download URL, or a workspace path; poll the file size and `unzip -t` before parsing. |
+| Barest-earth exclusion | no | `--barest-replace-fields "PaddockA,PaddockB"` replaces DEA barest blue (and drops BSI) in named paddocks with the recent Sentinel-2 bottom-quartile-NDVI blue composite, level-matched to DEA. Use for paddocks whose surface at the 2017-2020 DEA composite was not the current cropped soil (e.g. former tree plantation). Recorded in `provenance.json` -> `barest.replaced_fields`. |
 | Weights | no | `--weights '{"ndvi":0.3,"barest":0.17,"soil":0.21,"yield":0.17,"terrain":0.15}'` overrides group weights (defaults: NDVI 0.30 / barest 0.17 / soil 0.21 / yield 0.17 / terrain 0.15). |
 | Terrain (DEM) | no | Derived automatically from the `Elevation` column (metres) of the harvest shapefiles when `--yield-dir` is given: 10 m cell medians per file, median across files, light Gaussian smoothing; **`elev_abs` is absolute (m) farm-wide** — paddocks without harvest elevation are filled from Copernicus GLO-30, offset-matched (+5.4 m) — plus `slope_pct` (%). Disable with `--no-yield-dem`; disable only the fill with `--no-dem-fill`. Method/validation: [references/harvest-elevation-dem.md](references/harvest-elevation-dem.md). |
 | Design / budget | no | **Default `--design hybrid`**: fixed `--total-sites` (default 90) = `--min-per-paddock` anchor(s) (default 1 per paddock) + extra sites allocated across `--farm-zones` (default round(total/3)) farm-wide absolute zones in proportion to zone area, at least one extra per zone when extras allow. Legacy `--design per_paddock` uses `--max-sites` (5), `--ha-per-site` (30 ha floor), `--dispersion-target`, `--n-sites N`, `--min-ha-per-site`, `--k-rule silhouette`. |
@@ -74,8 +75,8 @@ Dependencies: `pip install numpy pandas geopandas shapely rasterio pyproj scikit
 |---|---|
 | `sites.geojson`, `sites.csv` | Every selected site: paddock, `n_sites_in_paddock`, `site_in_paddock`, stratum share, `zone_id` (hybrid; 0 = anchor), boundary clearance, per-feature values. |
 | `site_plots.geojson` | `plot_radius_m` circular sampling plots around each site. |
-| `paddock_summary.csv` | One row per paddock: area, interior area, **n_sites**, dispersion before/after, `k_dispersion`, `k_area`, variance explained, silhouette, closest site to boundary. |
-| `k_selection_by_paddock.csv` | Full k diagnostics per paddock (k = 1..max), so every count is auditable. |
+| `paddock_summary.csv` | One row per paddock: area, interior area, **n_sites**, closest site to boundary; legacy per-paddock runs also fill dispersion before/after, `k_dispersion`, `k_area`, variance explained, silhouette. |
+| `k_selection_by_paddock.csv` | Full k diagnostics per paddock (legacy `--design per_paddock` runs; absent in hybrid). |
 | `map_sites.png` | Feature maps + "sites per paddock" choropleth with the sites. |
 | `features/*.tif` | 10 m feature grids (NDVI metrics, barest blue, BSI, soil, yield — relative yield index when `--yield-dir`; `elev_abs`, `slope_pct` when harvest Elevation is present). |
 | `report.md` | Per-paddock table, sites table, data sources, caveats, sampling protocol. |
@@ -95,14 +96,16 @@ per paddock-year-crop z averaged across seasons → relative yield index) or one
 resampled to the grid. When the harvest shapefiles carry `Elevation`, those GPS heights are also
 mosaicked into a farm-wide absolute 10 m DEM (paddocks without harvest elevation filled from
 Copernicus GLO-30, offset-matched) and used as `elev_abs` (m) and `slope_pct`. Features are robustly standardised (median/IQR over finite values,
-clipped ±3.5), weighted, and, **for each paddock independently**, clustered with k-means on
-40 m block means for k = 1..`k_cap`. Dispersion is the RMS distance to the cluster centroid in
-weighted z units. k is the smallest value that brings within-stratum dispersion down to the
+clipped ±3.5) and weighted. **Default (`--design hybrid`)**: one anchor site per paddock (the
+pixel nearest the paddock's weighted feature centroid, penalised for local heterogeneity) plus
+extra sites allocated across `--farm-zones` farm-wide absolute zones by zone area (see Selection
+rules). **Legacy (`--design per_paddock`)**: for each paddock independently, cluster 40 m block
+means with k-means for k = 1..`k_cap`; dispersion is the RMS distance to the cluster centroid in
+weighted z units; k is the smallest value that brings within-stratum dispersion down to the
 dispersion target (default: the farm-median paddock's total dispersion), then floored by area:
-`k = max(k_dispersion, ceil(area_ha / --ha-per-site))`, capped at `--max-sites`. One site per
-stratum is the pixel closest to the stratum centroid in feature space, penalised for local
-heterogeneity, with adaptive spacing (`min(--site-separation-m, 0.7·sqrt(interior_ha·10000/k))`)
-and at least `headland_m + plot_radius_m` from the fence.
+`k = max(k_dispersion, ceil(area_ha / --ha-per-site))`, capped at `--max-sites`; one site per
+stratum is the pixel closest to the stratum centroid, penalised for local heterogeneity, with
+adaptive spacing and at least `headland_m + plot_radius_m` from the fence.
 
 ## Selection rules worth knowing
 
@@ -122,10 +125,18 @@ and at least `headland_m + plot_radius_m` from the fence.
   centroid (+ heterogeneity penalty) and keeps ≥`--site-separation-m` from every site. Per-paddock
   counts are an outcome. `provenance.json` -> `selection.zone_rows`; `sites.csv` -> `zone_id`
   (0 = anchor). Set `--design per_paddock` for the earlier k-per-paddock design.
+- **Absolute, not per-paddock relative, is the default for covariates.** Between-paddock
+  variation usually exceeds within-paddock variation (Burrandong p5-p95 medians: pH 0.33 vs
+  0.10, SOC 1.04 vs 0.51, elevation 60 vs 25 m). Per-paddock centring hides the larger contrast
+  and can spend lab tests on in-paddock splits that differ little in absolute terms. Only yield
+  (crop/season effects) is relative by necessity; add a paddock-level yield summary if yield
+  should rank paddocks. Clustering per paddock is translation-invariant, so switching a feature
+  between absolute and relative does not change its strata — the allocation rule does.
 - **Yield is partial and re-weighted per paddock.** Only paddocks with finite yield on ≥80% of
-  their interior get the yield group (weight 0.20). Paddocks without yield re-normalise the
-  NDVI/barest/soil weights (0.4375/0.25/0.3125) in `paddock_design` instead of receiving a
-  neutral yield vote; `provenance.json` records the groups used per paddock.
+  their interior get the yield group (weight 0.17). Paddocks without yield re-normalise the
+  remaining groups in `paddock_design` instead of receiving a neutral yield vote — with terrain
+  present NDVI 0.361 / barest 0.205 / soil 0.253 / terrain 0.181; with neither yield nor terrain
+  0.441 / 0.25 / 0.309; `provenance.json` records the groups used per paddock.
 - **Terrain is absolute and farm-wide.** Harvest-GPS elevation covers 21/40 paddocks; the other
   19 are filled from Copernicus GLO-30 (median alignment offset +5.4 m, applied to two tiles),
   validated at r = 0.9997 (0.48 m SD). The terrain group (weight 0.15) carries `elev_abs` 0.65 and
@@ -148,10 +159,10 @@ and at least `headland_m + plot_radius_m` from the fence.
   percentiles are near worst/best-year order statistics and CV = SD/mean is unstable on a
   mean-zero relative index. Keep the mean relative index; if stability is wanted use
   across-season SD (or p10) only where >=3 seasons exist. Detail in the Deere reference.
-- **Weights are priors, not fitted.** State the ordering at both levels: group NDVI 0.35 > soil
-  0.25 > barest 0.20 = yield 0.20, but at feature level the single `yield` column (0.200)
-  outweighs any single NDVI metric (0.105) only because the NDVI group weight is split across
-  four metrics. Never describe yield as weighted above NDVI. Run a quick sensitivity check
+- **Weights are priors, not fitted.** With the full stack the group order is NDVI 0.30 > soil
+  0.21 > barest 0.17 = yield 0.17 > terrain 0.15, but at feature level the single `yield` column
+  (0.170) outweighs any single NDVI metric (0.090) only because the NDVI group weight is split
+  across four metrics. Never describe yield as weighted above NDVI. Run a quick sensitivity check
   (equal groups; one shifted weighting, `--reuse-features` in a variant dir) and report the
   range of counts/movement instead of defending one weighting. Rationale, levels and the
   sensitivity protocol: [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md).
