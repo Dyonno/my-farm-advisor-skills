@@ -69,6 +69,17 @@ files can contain duplicate names (two "Triangle", two "Ram", two "Lost").
 5. **Season count** ranges 1-5 per paddock: flag single-season paddocks as noisier and consider
    down-weighting the yield group there.
 
+## Why the yield feature carries no p10 / p90 / CV
+
+NDVI gets median/p10/p90/CV because it has ~99 cloud-free dates per pixel. Yield has one value
+per harvest, at most five seasons (10 paddocks with 5, 3 with 4, 1 with 3, 2 with 2, 5 with 1 →
+only 14 of 21 yield paddocks have >= 3 seasons; 45 of 91 sites). With n <= 5 a quantile is an
+order statistic (p10 ~ worst year, p90 ~ best year) and single bad harvests dominate. A CV on
+the mean-zero relative index is unstable/undefined (SD/mean with mean ~ 0), unlike NDVI CV whose
+mean is ~0.4. Keep the mean relative index only. If a stability feature is requested, use the
+across-season SD (or p10) of the per-season z only for paddocks with >= 3 seasons and let the
+per-paddock availability check drop it elsewhere; never add CV for a zero-centred index.
+
 ## Partial coverage and the stratification weight (implemented)
 
 Yield usually covers a subset of paddocks. `paddock_design` renormalises the yield weight over
@@ -85,8 +96,12 @@ interior cell gaps up to `--yield-fill-m` (default 30 m) are nearest-filled firs
 `field_id`, drops `VRYIELDMAS <= 0` and `> --yield-max-t-ha` (15 t/ha), merges multi-crop
 paddock-years, aggregates 10 m cell means on the interior, z-scores within paddock-year-crop and
 averages seasons into the relative yield index. `--yield-file PATH --yield-column COL` remains
-available for a single pre-aggregated raster/vector layer. Verified on the five-season archive
-(78 files, 2.75 M points): 21 of 40 in-scope paddocks used in the strata, Balgarup excluded
-(only file all-zero), load time ~30 s; counts changed in 9 Mile (1→2) and Middle (1→2); the same run also activated the previously
-zeroed BSI feature, so the dispersion target moved (0.40→0.51) and Balgarup/Lost Trees dropped
-by one. Site positions in yield paddocks moved (median 181 m from the no-yield selection).
+available for a single pre-aggregated raster/vector layer. Verified on the five-season archive (78 files, 2.75 M points): 21 of 40 in-scope paddocks
+used, Balgarup excluded (only file all-zero), load time ~30 s. Against a matched no-yield
+baseline on the same NDVI 2022-2026/barest/soil features (`--reuse-features --skip-yield`,
+94 sites), the yield run gives 91 sites: five paddocks changed count (Middle 1→2, Sunnymia
+South 4→3, Wadara 3→2, Balgarup 4→3, Gravel Pit 5→4), previous sites in yield paddocks moved a
+median 103 m (max 694 m) vs 0 m elsewhere, and the share of yield paddocks whose sites straddle
+both sides of their yield median rose from 15/21 to 19/21. Align the NDVI window to the yield
+seasons: harvest year Y pairs with May-Oct Y (2022-2026 yield ⇒ `--start 2022-05-01
+--end 2026-10-31`).

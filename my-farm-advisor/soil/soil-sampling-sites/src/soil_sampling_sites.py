@@ -1850,6 +1850,9 @@ def run(args: argparse.Namespace) -> int:
         meta_path = out_dir / "features_meta.json"
         if meta_path.exists():
             meta.update(json.loads(meta_path.read_text()))
+        if args.skip_yield:
+            features.pop("yield", None)
+            meta["yield"] = None
     else:
         bbox_wgs = gdf.to_crs(4326).total_bounds.tolist()
         log_fn("Fetching Sentinel-2 NDVI metrics ...")
@@ -1907,7 +1910,11 @@ def run(args: argparse.Namespace) -> int:
             f_soil, m_soil = {}, {"source": "none"}
         features.update(f_soil)
         meta["soil"] = m_soil
-        if args.yield_dir:
+        if args.skip_yield:
+            meta["yield"] = None
+            features.pop("yield", None)
+            log_fn("Yield skipped (--skip-yield): matched no-yield baseline")
+        elif args.yield_dir:
             log_fn("Loading multi-year yield directory (Deere harvest shapefiles) ...")
             f_y, m_y = fetch_yield_dir(
                 args.yield_dir, grid, gdf, field_idx, interior,
@@ -2158,8 +2165,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--country", default=None, help="ISO country code override (default: boundary 'country' property, else US)")
     s.add_argument("--farm", default=None)
     s.add_argument("--name-column", default="field")
-    s.add_argument("--start", default="2021-05-01", help="NDVI series start (default WA growing season)")
-    s.add_argument("--end", default="2025-10-31")
+    s.add_argument("--start", default="2022-05-01", help="NDVI series start (align with yield years: harvest Y <-> May-Oct Y)")
+    s.add_argument("--end", default="2026-10-31")
     s.add_argument("--max-cloud", type=float, default=40.0)
     s.add_argument("--min-obs", type=int, default=5)
     s.add_argument("--threads", type=int, default=8)
@@ -2189,6 +2196,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yield-max-t-ha", type=float, default=15.0, help="drop yield points above this (glitch filter)")
     s.add_argument("--yield-min-coverage", type=float, default=0.8, help="min fraction of paddock interior with yield to use it")
     s.add_argument("--yield-fill-m", type=float, default=30.0, help="fill yield cell gaps up to this distance inside the paddock")
+    s.add_argument("--skip-yield", action="store_true",
+                   help="ignore yield inputs (also drops cached yield when reusing features) — for matched no-yield baselines")
     s.add_argument("--reuse-features", action="store_true", help="reuse features.npz from a previous run in --out")
     s.add_argument("--quiet", action="store_true")
     sub.add_parser("selftest", help="run the offline synthetic algorithm test")

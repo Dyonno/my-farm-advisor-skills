@@ -63,6 +63,9 @@ the lab result remains the evidence.
 - Per pixel over the stack: median, p10, p90, CV; pixels with fewer than `--min-obs` (default 5)
   observations are masked.
 - Scenes are cached as `.npy` under `<out>/cache/ndvi/`; reruns only fetch missing scenes.
+- **Match the NDVI years to the yield years.** A harvest in year Y reflects the May-Oct growing
+  season Y. Using 2021-2025 NDVI against 2022-2026 yield leaves the two supports offset by a
+  year; pass `--start 2022-05-01 --end 2026-10-31` (the default) so both cover 2022-2026.
 
 ### 3. Barest earth + BSI (+ gap fill)
 
@@ -107,6 +110,11 @@ paddock:
 - fill interior cell gaps up to `--yield-fill-m` (default 30 m) by nearest cell;
 - the paddock uses the yield group only if finite yield covers at least `--yield-min-coverage`
   (default 0.8) of its interior; otherwise its yield feature stays NaN.
+
+For a matched "effect of yield" comparison, rerun the same feature cache with
+`--reuse-features --skip-yield` into a separate `--out`: it drops the yield group but keeps
+NDVI/barest/soil identical (the farm-wide dispersion target still moves, because yield changes
+it). Record the no-yield run's site count next to the yield run in reporting.
 
 Raw t/ha medians by season/crop are kept in `provenance.json` (`yield.field_stats`) for
 reporting. A paddock without yield re-normalises the NDVI/barest/soil group weights for that
@@ -247,6 +255,9 @@ parameters.
   paddock names: two Triangle, two Ram, two Lost). A paddock-year may hold two crops; normalise
   within paddock-year-crop. Yield covers a subset of paddocks — re-weight per paddock, don't
   zero-fill.
+- **Align NDVI years to yield years** — harvest year Y pairs with the May-Oct growing season Y;
+  an offset window (e.g. 2021-2025 NDVI vs 2022-2026 yield) conflates a year of conditions with
+  the yield effect.
 - **Raw t/ha is not a within-farm covariate** — canola and barley differ ~2× and seasons differ;
   use the per-paddock-year-crop z index and keep raw t/ha for reporting.
 - **Do not delete the cache dir mid-run**: NDVI `.npy` files and the barest-earth tile index are

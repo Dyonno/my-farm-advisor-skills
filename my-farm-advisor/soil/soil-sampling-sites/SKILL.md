@@ -6,7 +6,7 @@ description: >
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.3.0"
+  version: "1.5.0"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -46,17 +46,21 @@ python src/soil_sampling_sites.py select \
   --boundaries farm_paddocks.gpkg \
   --out "${DATA_PIPELINE_DATA_ROOT}/data-pipeline/soil-sampling-sites/burrandong" \
   --country AU --farm "Burrandong" \
-  --start 2021-05-01 --end 2025-10-31
+  --start 2022-05-01 --end 2026-10-31
 ```
 
+Set `--start/--end` to the same seasons as your yield years: harvest year Y pairs with the May-Oct growing season Y. For a matched "effect of yield" comparison, rerun with `--reuse-features --skip-yield` into another `--out` (see GUIDE §5).
+
 Outputs stay outside Git (the `--out` directory); nothing is written into the skill tree.
+
+Dependencies: `pip install numpy pandas geopandas shapely rasterio pyproj scikit-learn matplotlib pystac-client planetary-computer requests` (a scratch venv can be pruned between sessions; recreate from this list).
 
 ## Inputs
 
 | Input | Required | Notes |
 |---|---|---|
 | Field boundaries | yes | GeoJSON/GPKG/shapefile polygon layer, any CRS. `field` (or `--name-column`) names paddocks; `field_id` disambiguates duplicate names; `country` drives soil routing. |
-| Yield | no | `--yield-dir` = folder of per-paddock-year Deere harvest shapefiles + metadata JSON (join `FieldId` = `field_id`; cleaned, 10 m cell means, per paddock-year-crop z averaged into a multi-year relative yield index). Or `--yield-file`/`--yield-column` for one raster/vector layer (kg/ha auto-converts to t/ha). Schema, cleaning thresholds and normalisation: [references/deere-harvest-archive.md](references/deere-harvest-archive.md). Above the chat attachment limit, ask for a 10 m GeoTIFF, a slim zipped CSV/GPKG, a download URL, or a workspace path; poll the file size and `unzip -t` before parsing. |
+| Yield | no | `--yield-dir` = folder of per-paddock-year Deere harvest shapefiles + metadata JSON (join `FieldId` = `field_id`; cleaned, 10 m cell means, per paddock-year-crop z averaged into a multi-year relative yield index). Or `--yield-file`/`--yield-column` for one raster/vector layer (kg/ha auto-converts to t/ha). Use `--skip-yield` (with `--reuse-features`) to produce a matched no-yield baseline from the same feature stack. Schema, cleaning thresholds and normalisation: [references/deere-harvest-archive.md](references/deere-harvest-archive.md). Above the chat attachment limit, ask for a 10 m GeoTIFF, a slim zipped CSV/GPKG, a download URL, or a workspace path; poll the file size and `unzip -t` before parsing. |
 | Weights | no | `--weights '{"ndvi":0.35,"barest":0.2,"soil":0.25,"yield":0.2}'` overrides group weights. |
 | Sites per paddock | no | `--max-sites` (default 5) caps the count; `--ha-per-site` (default 30 ha) is the area floor; `--dispersion-target` (default: farm median paddock dispersion) sets the variability target; `--n-sites N` forces a fixed count; `--min-ha-per-site` (default 2 ha interior) caps tiny paddocks; `--k-rule silhouette` restores the legacy rule. |
 
@@ -114,6 +118,17 @@ and at least `headland_m + plot_radius_m` from the fence.
   before/after counts rather than defending the model.
 - **Single-season paddocks.** Yield history ranges 1-5 seasons; paddocks with only one harvest
   have a noisier yield index — flag them in reporting or lower the yield group weight.
+- **No p10/p90/CV for yield.** Yield has at most five seasonal observations per pixel, so
+  percentiles are near worst/best-year order statistics and CV = SD/mean is unstable on a
+  mean-zero relative index. Keep the mean relative index; if stability is wanted use
+  across-season SD (or p10) only where >=3 seasons exist. Detail in the Deere reference.
+- **Weights are priors, not fitted.** State the ordering at both levels: group NDVI 0.35 > soil
+  0.25 > barest 0.20 = yield 0.20, but at feature level the single `yield` column (0.200)
+  outweighs any single NDVI metric (0.105) only because the NDVI group weight is split across
+  four metrics. Never describe yield as weighted above NDVI. Run a quick sensitivity check
+  (equal groups; one shifted weighting, `--reuse-features` in a variant dir) and report the
+  range of counts/movement instead of defending one weighting. Rationale, levels and the
+  sensitivity protocol: [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md).
 - **Area cap.** k is capped at `floor(interior_ha / --min-ha-per-site)` so a 2 ha interior
   cannot get 5 sites.
 - **Spacing** inside a paddock is `min(--site-separation-m, 0.7·sqrt(interior_ha·10000/k))`,
@@ -122,6 +137,26 @@ and at least `headland_m + plot_radius_m` from the fence.
 - Paddocks under `--min-area-ha` (default 5 ha; feedlots, holding pens) get no sites.
 - Gridded soil layers are **model estimates**, not a soil survey. The map stratifies sampling;
   the lab result is the evidence.
+
+## Reporting a change between runs
+
+When a rerun adds a feature or changes a rule, the user expects a before/after explanation —
+usually a self-contained **HTML info page with images** (`index.html` + `images/` + `README.md`).
+
+- Preserve the previous run first: copy `sites.*`, `paddock_summary.csv`, `report.md`,
+  `map_sites.png`, `provenance.json` to `out_no_yield/` before the new run overwrites `--out`.
+- Compare per-paddock counts and site displacement (previous site → nearest new site in the same
+  paddock), split by whether the new feature applies. `python scripts/compare_runs.py --old
+  out_no_yield --new out` writes `compare_sites_by_paddock.csv` and the summary lines.
+- Control for confounds: if the same run changed standardisation or the dispersion target, say so
+  and use the feature-absent paddocks' movement as the control; never attribute that movement to
+  the new feature.
+- Deliver a **single self-contained `index.html`**: embed every figure as a base64 data URI
+  (`src="data:image/png;base64,..."`). Relative `images/` paths do not render when the file is
+  opened standalone or in the workspace viewer; keep `index_linked.html` only as an optional
+  served copy.
+- Page structure, figure specs, QA and matplotlib pitfalls:
+  [references/change-review-and-info-page.md](references/change-review-and-info-page.md).
 
 ## Data sources (verified live December 2026)
 
