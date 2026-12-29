@@ -16,8 +16,8 @@ into two 10 m terrain features — no external DEM is fetched.
    Interior gaps ≤ `fill_m` (50 m) are nearest-filled. A paddock with too few points (Balgarup:
    15 points) is skipped and keeps the other groups.
 5. Smooth with a Gaussian of sigma `smooth_sigma_m` (10 m, one cell).
-6. Features: `elev_rel` = smoothed elevation minus the paddock-interior median (m); `slope_pct`
-   = 100 × gradient magnitude of the smoothed surface.
+6. Features: `elev_abs` = smoothed **absolute** elevation (m); `slope_pct` = 100 × gradient
+   magnitude of the smoothed surface.
 
 ## Validation (Burrandong archive, Dec 2026)
 
@@ -28,12 +28,22 @@ into two 10 m terrain features — no external DEM is fetched.
   where relief is only a few metres) — expected when signal is small relative to noise.
 - Coverage: 21 of 22 paddocks with harvest files used, median coverage 99.8% (min 88.6%).
 
+## Copernicus fill for paddocks without harvest elevation
+
+Terrain is absolute and farm-wide. Paddocks with no (or <80%) harvest elevation are filled from
+Copernicus GLO-30 (`cop-dem-glo-30` on Planetary Computer; all intersecting tiles are mosaicked —
+the farm straddles S34/S35). The CopDEM surface is offset-matched to the harvest datum by
+`median(harvest − CopDEM)` over overlapping interior cells (+5.44 m on this archive). Result
+here: 21 harvest + 19 CopDEM = 40/40 paddocks. `--no-dem-fill` keeps harvest-only terrain;
+`--no-yield-dem` disables terrain. `provenance.json` -> `terrain.copernicus_fill`.
+
 ## Limits
 
 - Resolves paddock-scale relief (~20–30 m after smoothing), not centimetre gilgai depressions
   (PA in Practice III p. 77 needs RTK/levelling for those).
 - `slope_pct` is a 10 m gradient of a smoothed surface; treat as a relative indicator, not a
   design slope.
-- Only paddocks with harvest files have terrain. The remaining 18 paddocks keep NDVI/barest/soil
-  (and yield if present). A public DEM (Copernicus GLO-30) could fill the gap if wanted later.
-- `--no-yield-dem` disables terrain for ablation runs.
+- With CopDEM fill terrain is complete; without it only harvest paddocks have terrain.
+- `--no-yield-dem` disables terrain; `--no-dem-fill` disables only the CopDEM fill.
+- Terrain is absolute farm-wide by default (not paddock-centred); a relative version can be
+  derived per paddock if within-paddock position is wanted.

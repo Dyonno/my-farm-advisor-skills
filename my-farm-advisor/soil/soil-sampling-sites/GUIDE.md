@@ -121,25 +121,26 @@ reporting. A paddock without yield re-normalises the NDVI/barest/soil group weig
 paddock (see §6) — it never gets a neutral yield vote. NDVI p90 remains a *productivity proxy*,
 not yield; do not present it as yield.
 
-### 5b. Terrain from harvest Elevation (DEM)
+### 5b. Terrain from harvest Elevation (DEM) — absolute, farm-wide
 
-When `--yield-dir` points at Deere harvest shapefiles, any `Elevation` column (metres) is reused as
-a DEM — no external terrain fetch:
+When `--yield-dir` points at Deere harvest shapefiles, the `Elevation` column (metres) is reused as
+a DEM:
 
 - per paddock (`FieldId` = `field_id`): per-file 10 m cell median elevation → median across files
   (cross-season cell SD ~0.4 m; overlapping-season differences <1 m);
-- nearest fill of interior gaps ≤ `--yield-fill-m`-style 50 m, then Gaussian smoothing σ = 10 m
-  (`smooth_sigma_m` in `fetch_dem_from_yield`);
-- `elev_rel` = smoothed elevation − paddock-interior median (m); `slope_pct` = 100 × gradient
-  magnitude of that surface;
-- a paddock needs elevation on ≥80% of its interior; paddocks whose files lack `Elevation` or have
-  too few points are skipped (Balgarup has 15 points → no terrain);
-- `--no-yield-dem` disables the group (e.g. for an ablation run).
+- interior gaps ≤ 50 m nearest-filled, then Gaussian smoothing σ = 10 m;
+- `elev_abs` = smoothed **absolute** elevation (m); `slope_pct` = 100 × gradient magnitude;
+- a paddock needs elevation on ≥80% of its interior from harvest files; otherwise (and for
+  paddocks without harvest files) the gap is filled from **Copernicus GLO-30** (cop-dem-glo-30,
+  all intersecting tiles mosaicked), offset-matched to the harvest datum by
+  `median(harvest − CopDEM)` on overlap (+5.4 m on this farm). Here 21 paddocks are harvest and
+  19 CopDEM-filled, so terrain covers 40/40 paddocks;
+- `--no-yield-dem` disables terrain entirely; `--no-dem-fill` keeps only harvest-Elevation paddocks.
 
-Validated on the Burrandong archive against Copernicus GLO-30 (90 m): raw 10 m cell medians
+Validated on the Burrandong archive against Copernicus GLO-30 (30/90 m): raw 10 m cell medians
 r = 0.9997, mean offset +5.4 m, 0.48 m SD. This is paddock-scale relief (~20–30 m), not
-centimetre depressions; treat `slope_pct` as a smoothed 10 m gradient. `provenance.json`
-(`terrain`) records coverage, relief and per-paddock stats.
+centimetre depressions; `slope_pct` is a smoothed 10 m gradient. `provenance.json` (`terrain`)
+records sources, coverage, the alignment offset and per-paddock stats.
 
 ### 6. Feature design and weights
 
@@ -155,12 +156,31 @@ centimetre depressions; treat `slope_pct` as a smoothed 10 m gradient. `provenan
 - Group weights are re-normalised **per paddock** over the groups actually available there
   (`paddock_design`): with the full stack (yield + terrain) NDVI 0.30 / barest 0.17 / soil 0.21 /
   yield 0.17 / terrain 0.15; without yield but with terrain 0.361 / 0.205 / 0.253 / 0.181;
-  without either 0.441 / 0.25 / 0.309. Terrain carries `elev_rel` 0.65 and `slope_pct` 0.35.
+  without either 0.441 / 0.25 / 0.309. Terrain carries `elev_abs` 0.65 and `slope_pct` 0.35 (absolute, not paddock-centred).
   The z arrays stay farm-wide; only the weights change, so variance stays on one scale. A
   paddock's used groups are recorded in `provenance.json` (`selection.paddock_design`,
   including `yield_used` and `terrain_used`).
 
-### 7. Per-paddock stratification (count = 1..max_sites)
+### 6b. Hybrid farm-wide budget (default design)
+
+`--design hybrid` (default) replaces the per-paddock k allocation with a fixed farm budget:
+
+- `--total-sites` (default 90) split into `--min-per-paddock` anchor site(s) (default 1 per
+  paddock — the pixel closest to the paddock's weighted feature centroid) and the remainder as
+  farm-wide extra sites;
+- farm-wide zones: k-means on 40 m block means over the whole interior, using the **complete
+  absolute** feature groups (NDVI, barest-earth, soil, elevation, slope); `yield` is excluded
+  because it is partial and within-paddock relative. Number of zones `--farm-zones` (default
+  round(total/3), 30 here);
+- extras apportioned by zone area (largest remainder), with at least one per zone when extras
+  allow (here 50 extras over 30 zones → 10 ×1, 20 ×2);
+- within a zone an extra is the pixel nearest the zone centroid (± local heterogeneity penalty),
+  keeping ≥ `--site-separation-m` from every selected site (halved then ignored if needed);
+- per-paddock site counts are an outcome and may exceed `--max-sites`; `sites.csv` records
+  `zone_id` (0 = anchor). `provenance.json` -> `selection.mode=hybrid`, `zone_rows`.
+  `--design per_paddock` restores the earlier k-per-paddock behaviour.
+
+### 7. Per-paddock stratification (count = 1..max_sites, legacy)
 
 For **every paddock independently**:
 
@@ -220,8 +240,8 @@ n_sites_in_paddock, site_in_paddock, stratum_share_pct, plot_radius_m, dist_to_b
 constraints_relaxed, lon, lat` plus one column per feature (`ndvi_median`, `ndvi_p10`, `ndvi_p90`,
 `ndvi_cv`, `barest_blue`, `bare_bsi`, `clay`, `sand`, `soc`, `ph`, `cec`, and `yield` when
 supplied). `stratum_share_pct` is the share of that paddock's interior in the site's stratum.
-`elev_rel` and `slope_pct` are NaN where harvest elevation is unavailable (paddocks without
-harvest files).
+`zone_id` is present for hybrid runs (0 = paddock anchor; >0 = farm-wide zone).
+`elev_abs` and `slope_pct` are absolute and complete (CopDEM fill where harvest data is absent).
 When `--yield-dir` is used the `yield` column is the multi-year relative index (z units); when
 `--yield-file` is used it is physical t/ha.
 
@@ -246,10 +266,11 @@ parameters.
 6. `provenance.json` scene count > 0, soil URLs/DOIs present, gap-fill coverage recorded.
 7. With `--yield-dir`: sites in yield paddocks have finite `yield`; yield-less paddocks show
    `yield_used: false` in `provenance.json`; `yield.field_stats` carries the raw season medians.
-8. With harvest elevation: `terrain.paddocks_with_terrain` matches the paddocks with harvest files
-   (22 here, 21 usable), sites in those paddocks have finite `elev_rel`/`slope_pct`, and
-   `paddock_design[*].terrain_used` is true for them. Spot-check one paddock's DEM against a
-   public DEM (Copernicus GLO-30 r > 0.99 on this farm).
+8. With harvest elevation: `terrain.paddocks_with_terrain` is 40/40 with CopDEM fill (21 harvest,
+   19 filled); `terrain.copernicus_fill.offset_m_applied` is ~+5.4 m; every site has finite
+   `elev_abs`/`slope_pct`. Spot-check one paddock's DEM against Copernicus GLO-30 (r > 0.99).
+9. Hybrid runs: `selection.mode=hybrid`, `selection.zone_rows` sums to `extra_sites`, every zone
+   has ≥1 site, `sites.csv` has `zone_id`, and total sites equal `--total-sites` (90 here).
 
 ## Gotchas learned in development
 
@@ -279,10 +300,12 @@ parameters.
   Pass 1 of the run computes `rms_1` on block means, the same Xb used for k-means.
 - **Duplicate paddock names are real** — the Burrandong boundary file has two `Triangle`, two
   `Ram`, two `Lost`. Join harvest files and DEM by `FieldId`/`field_id`, never by name.
+- **Hybrid zones exclude yield** — it is partial (21/40) and within-paddock relative; including it would either drop
+  paddocks or distort the zones. Yield still weights the per-paddock anchor and extra scores where present.
 - **Harvest elevation is GPS height, not a survey** — per-file offsets can reach ~20 m when a
   file covers a different paddock with the same name; overlapping-season diffs are <1 m. Mosaic
-  by `field_id`, then express as within-paddock relative elevation; never mix absolute heights
-  across paddocks.
+  by `field_id`; CopDEM fill is offset-matched before use. Terrain is absolute farm-wide by
+  default (see §5b).
 - **Yield is a Python keyword** — in analysis scripts read the column as `sites["yield"]`, never
   `sites.yield` (SyntaxError).
 - **Join Deere harvest files on `FieldId`, never paddock name** (the boundary file has duplicate
@@ -305,7 +328,8 @@ Typical WA wheatbelt farm (~2,000 ha, 40 paddocks) at 10 m:
 - S2 bare-soil blue gap fill: ~2-4 min (99 B02 reads + per-pixel bottom-quartile composite).
 - SLGA clips: ~10 s per property/depth (10 clips).
 - Yield directory (78 shapefiles, 2.75 M points): ~30 s (read, clean, 10 m cell means, multi-year index).
-- Harvest DEM (same files, Elevation): ~30 s extra (read, 10 m medians, smoothing, `elev_rel`, `slope_pct`).
+- Harvest DEM (same files, Elevation): ~30 s extra (read, 10 m medians, smoothing, `elev_abs`, `slope_pct`); CopDEM
+  fill adds ~10 s when needed.
 - Per-paddock k-means + site pick: ~1-2 min for 40 paddocks.
 - Maps + report: seconds.
 

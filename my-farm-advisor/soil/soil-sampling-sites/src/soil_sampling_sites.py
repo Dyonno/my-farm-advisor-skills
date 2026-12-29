@@ -73,7 +73,7 @@ FEATURE_GROUPS: dict[str, dict[str, float]] = {
     "barest": {"barest_blue": 0.65, "bare_bsi": 0.35},
     "soil": {"clay": 0.20, "sand": 0.20, "soc": 0.20, "ph": 0.20, "cec": 0.20},
     "yield": {"yield": 1.0},
-    "terrain": {"elev_rel": 0.65, "slope_pct": 0.35},
+    "terrain": {"elev_abs": 0.65, "slope_pct": 0.35},
 }
 DEFAULT_GROUP_WEIGHTS = {"ndvi": 0.30, "barest": 0.17, "soil": 0.21, "yield": 0.17, "terrain": 0.15}
 
@@ -1096,9 +1096,10 @@ def fetch_dem_from_yield(
     smooth_sigma_m: float = 10.0,
     fill_m: float = 50.0,
     min_coverage: float = 0.8,
+    fill_copernicus: bool = True,
     log_fn=log,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
-    """Harvest GPS ``Elevation`` -> 10 m DEM features (relative elevation, slope).
+    """Harvest GPS ``Elevation`` -> 10 m DEM features (absolute elevation, slope).
 
     Per paddock (joined on ``FieldId`` = boundary ``field_id``): read the
     ``Elevation`` column (metres) from every harvest shapefile, aggregate points
@@ -1107,7 +1108,7 @@ def fetch_dem_from_yield(
     nearest cell, smooth with a Gaussian of sigma ``smooth_sigma_m`` (default
     10 m) to suppress GPS noise, then derive:
 
-      * ``elev_rel``  = smoothed elevation minus the paddock-interior median (m)
+      * ``elev_abs``  = smoothed absolute elevation (m), Copernicus GLO-30 fill where harvest elevation is missing
       * ``slope_pct`` = 100 * gradient magnitude of the smoothed 10 m surface
 
     A paddock uses these features only if the embedded elevation covers at least
@@ -1156,7 +1157,7 @@ def fetch_dem_from_yield(
         by_fid.setdefault(r["fid"], []).append(r)
 
     feats = {
-        "elev_rel": np.full(grid.shape(), np.nan, dtype="float32"),
+        "elev_abs": np.full(grid.shape(), np.nan, dtype="float32"),
         "slope_pct": np.full(grid.shape(), np.nan, dtype="float32"),
     }
     stats: dict[str, Any] = {}
@@ -1248,24 +1249,81 @@ def fetch_dem_from_yield(
         m_f_sub = mask_f[r0:r1, c0:c1]
         if m_f_sub.sum() == 0:
             continue
-        med_f = float(np.median(sm[m_f_sub]))
-        rel = (sm - med_f).astype("float32")
         gy, gx = np.gradient(sm, grid.res)
         slope = (100.0 * np.hypot(gx, gy)).astype("float32")
-        feats["elev_rel"][r0:r1, c0:c1][m_f_sub] = rel[m_f_sub]
+        feats["elev_abs"][r0:r1, c0:c1][m_f_sub] = sm[m_f_sub]
         feats["slope_pct"][r0:r1, c0:c1][m_f_sub] = slope[m_f_sub]
-        rec_stat["elev_range_m"] = [round(float(np.nanmin(rel[m_f_sub])), 1), round(float(np.nanmax(rel[m_f_sub])), 1)]
+        rec_stat["elev_range_m"] = [round(float(np.nanmin(sm[m_f_sub])), 1), round(float(np.nanmax(sm[m_f_sub])), 1)]
         rec_stat["slope_p90_pct"] = round(float(np.nanpercentile(slope[m_f_sub], 90)), 2)
         n_used += 1
         log_fn(f"  terrain {rec_stat['field']}: coverage {cov:.0%}, files {len(items)}, "
-               f"relief {rec_stat['elev_range_m'][0]:+.1f}..{rec_stat['elev_range_m'][1]:+.1f} m, "
+               f"abs elevation {rec_stat['elev_range_m'][0]:.1f}..{rec_stat['elev_range_m'][1]:.1f} m, "
                f"slope p90 {rec_stat['slope_p90_pct']:.1f}%")
+
+    # Fill paddocks without harvest elevation from Copernicus GLO-30 (offset-matched to the harvest datum)
+    n_cop_filled = 0
+    cop_info: dict[str, Any] = {}
+    if fill_copernicus and n_used < len(gdf_fields):
+        try:
+            import pystac_client
+            import planetary_computer
+            from rasterio.warp import reproject, Resampling as _Rs
+
+            bbox = gdf_fields.to_crs(4326).total_bounds.tolist()
+            cat = pystac_client.Client.open(
+                "https://planetarycomputer.microsoft.com/api/stac/v1",
+                modifier=planetary_computer.sign_inplace,
+            )
+            items = list(cat.search(collections=["cop-dem-glo-30"], bbox=bbox, limit=5).items())
+            if items:
+                dst = np.full(grid.shape(), np.nan, dtype="float32")
+                for it in items:
+                    with rasterio.open(it.assets["data"].href) as ds:
+                        tmp = np.full(grid.shape(), np.nan, dtype="float32")
+                        reproject(source=rasterio.band(ds, 1), destination=tmp,
+                                  src_transform=ds.transform, src_crs=ds.crs,
+                                  dst_transform=grid.transform, dst_crs=grid.crs,
+                                  resampling=_Rs.bilinear, dst_nodata=np.nan)
+                        dst = np.where(np.isfinite(dst), dst, tmp)
+                ov = np.isfinite(dst) & np.isfinite(feats["elev_abs"]) & interior
+                if ov.sum() > 1000:
+                    offset = float(np.nanmedian(feats["elev_abs"][ov] - dst[ov]))
+                    cop = (dst + offset).astype("float32")
+                    gy, gx = np.gradient(cop, grid.res)
+                    cslope = (100.0 * np.hypot(gx, gy)).astype("float32")
+                    for fid in sorted(int(v) for v in np.unique(field_idx[interior])):
+                        mask_f = interior & (field_idx == fid)
+                        if mask_f.sum() == 0:
+                            continue
+                        fid_s = str(gdf_fields["field_id"].iloc[fid - 1])
+                        st = stats.get(fid_s, {})
+                        if st.get("used"):
+                            continue
+                        ok = mask_f & np.isfinite(cop)
+                        if ok.sum() < 16:
+                            continue
+                        feats["elev_abs"][ok] = cop[ok]
+                        feats["slope_pct"][ok] = cslope[ok]
+                        stats[fid_s] = {"field": str(gdf_fields["field"].iloc[fid - 1]), "used": True,
+                                        "coverage": round(float(ok.sum()) / max(1, int(mask_f.sum())), 3),
+                                        "source": "Copernicus GLO-30 (offset-matched)",
+                                        "n_files_with_elevation": 0}
+                        n_cop_filled += 1
+                        n_used += 1
+                    cop_info = {"reference": "Copernicus GLO-30 (cop-dem-glo-30)", "offset_m_applied": round(offset, 2),
+                                "paddocks_filled": n_cop_filled,
+                                "alignment": "median(harvest Elevation - CopDEM) on overlapping interior cells"}
+                    log_fn(f"Terrain: filled {n_cop_filled} paddock(s) without harvest elevation from Copernicus GLO-30 "
+                           f"(offset {offset:+.2f} m)")
+        except Exception as exc:  # network/STAC failure must not fail the run
+            cop_info = {"error": str(exc)}
+            log_fn(f"Terrain CopDEM fill skipped: {exc}")
 
     meta = {
         "available": n_used > 0,
-        "source": "harvest Elevation (Deere shapefiles, same directory as yield)",
-        "feature_kind": "relative_elevation_and_slope",
-        "features": ["elev_rel", "slope_pct"],
+        "source": "harvest Elevation (Deere shapefiles) with Copernicus GLO-30 fill where missing" if n_cop_filled else "harvest Elevation (Deere shapefiles, same directory as yield)",
+        "feature_kind": "absolute_elevation_and_slope",
+        "features": ["elev_abs", "slope_pct"],
         "method": "median 10 m cell Elevation per file, median across files, nearest fill <= fill_m, Gaussian smooth",
         "smooth_sigma_m": float(smooth_sigma_m),
         "fill_m": float(fill_m),
@@ -1275,6 +1333,7 @@ def fetch_dem_from_yield(
         "field_stats": stats,
         "skipped_files": skipped,
         "validation": {"reference": "Copernicus GLO-30", "note": "validated on the Burrandong archive at r=0.9997; mean offset +5.4 m, 0.48 m SD; not re-run per run"},
+        "copernicus_fill": cop_info or None,
     }
     log_fn(f"Terrain: {n_used}/{len(gdf_fields)} paddocks used (harvest Elevation)")
     return feats, meta
@@ -1628,6 +1687,8 @@ def pick_sites(
 # Outputs
 # --------------------------------------------------------------------------- #
 def _fmt(v: Any, nd: int = 2) -> str:
+    if v is None:
+        return ""
     try:
         f = float(v)
     except Exception:
@@ -1669,6 +1730,7 @@ def write_sites(
             "dist_to_boundary_m": round(dist, 1),
             "score": round(float(s["score"]), 3),
             "constraints_relaxed": ";".join(s["constraints_relaxed"]),
+            "zone_id": int(s.get("zone_id", 0)),
         }
         for f, arr in features.items():
             if arr is not None:
@@ -1770,8 +1832,8 @@ def make_map(
         ("ndvi_cv", "NDVI CV (higher = less stable)", "magma_r"),
         ("barest_blue", "Barest-earth blue reflectance", "cividis"),
         ("bare_bsi", "Bare Soil Index (barest earth)", "BrBG"),
-        ("elev_rel", "Harvest-DEM relative elevation (m)", "terrain"),
-        ("slope_pct", "Harvest-DEM slope (%)", "YlOrBr"),
+        ("elev_abs", "Absolute elevation (m, harvest DEM + CopDEM fill)", "terrain"),
+        ("slope_pct", "Slope (%) — harvest DEM + CopDEM fill", "YlOrBr"),
         ("clay", "SLGA clay, 0-10 cm (%)", "YlOrBr"),
         ("sand", "SLGA sand, 0-10 cm (%)", "YlOrBr_r"),
         ("soc", "SLGA organic carbon, 0-10 cm (%)", "Greens"),
@@ -1862,8 +1924,12 @@ def write_report(
                      f"{sum(1 for c in counts if c == 1)} paddock(s) needed one site and "
                      f"{sum(1 for c in counts if c >= 3)} needed three or more.")
         lines.append("")
-        lines.append("Each paddock was stratified **independently**: its own within-paddock feature variability drives "
-                     "how many sites it receives, capped at `--max-sites` (default 5).")
+        if meta.get("selection", {}).get("design") == "hybrid" or meta.get("selection", {}).get("mode") == "hybrid":
+            lines.append("Design: **hybrid farm-wide budget** — one anchor site per paddock (most representative location), "
+                         "plus extra sites allocated across farm-wide absolute zones (see 'How the number of sites per paddock was chosen').")
+        else:
+            lines.append("Each paddock was stratified **independently**: its own within-paddock feature variability drives "
+                         "how many sites it receives, capped at `--max-sites` (default 5).")
     lines.append("")
     lines.append("## Sites per paddock")
     lines.append("")
@@ -1879,7 +1945,7 @@ def write_report(
     lines.append("## Selected sites")
     lines.append("")
     show = ["site_id", "field", "site_in_paddock", "stratum_share_pct", "lon", "lat"]
-    for f in ("ndvi_median", "ndvi_p10", "barest_blue", "clay", "soc", "ph", "yield", "elev_rel", "slope_pct"):
+    for f in ("ndvi_median", "ndvi_p10", "barest_blue", "clay", "soc", "ph", "yield", "elev_abs", "slope_pct"):
         if f in sites.columns:
             show.append(f)
     show += ["dist_to_boundary_m"]
@@ -1898,6 +1964,11 @@ def write_report(
                  f"with its centre at least {headland_m + plot_radius_m:.0f} m inside the paddock boundary "
                  f"(headland {headland_m:.0f} m + plot radius). `stratum_share_pct` is the share of that paddock's interior "
                  f"in the site's stratum. `dist_to_boundary_m` is the measured distance from the site point to the paddock boundary.")
+    if meta.get("selection", {}).get("design") == "hybrid" or meta.get("selection", {}).get("mode") == "hybrid":
+        lines.append("")
+        lines.append("`zone_id` is the farm-wide absolute zone of an extra site (0 = paddock anchor). `stratum_share_pct` is the "
+                     "share of that paddock's interior in the site's farm-wide zone (100 for an anchor, which represents the whole "
+                     "paddock). Dispersion and variance columns in the table above apply only to `--design per_paddock`.")
     if (meta.get("yield") or {}).get("feature_kind") == "relative_yield_index":
         lines.append("")
         lines.append("The `yield` column in this table is the multi-year relative yield index (z units), not t/ha; "
@@ -1906,7 +1977,18 @@ def write_report(
     lines.append("## How the number of sites per paddock was chosen")
     lines.append("")
     selm = meta.get("selection", {})
-    if selm.get("k_rule", "dispersion") == "dispersion":
+    if selm.get("design") == "hybrid" or selm.get("mode") == "hybrid":
+        lines.append(f"**Hybrid farm-wide budget.** Target {selm.get('total_sites_target')} sites: "
+                     f"{selm.get('anchors')} anchor site(s) — one most-representative location per paddock — plus "
+                     f"{selm.get('extra_sites')} extra sites allocated across **{selm.get('farm_zones')} farm-wide zones** in "
+                     "proportion to zone area (largest remainder). Zones are k-means clusters of 40 m block means over the whole "
+                     "farm using the complete **absolute** layers (" + ", ".join(selm.get("zone_features", [])) + "); "
+                     "yield is excluded from zone definition (partial coverage, within-paddock relative). Within each zone an extra "
+                     "site is the pixel nearest the zone centroid (plus a local-heterogeneity penalty), keeping at least "
+                     f"{_fmt(selm.get('site_separation_m_cap'), 0)} m from every other site, relaxing by half if needed. "
+                     "Per-paddock site counts are an outcome, not a target; `zone_rows` in provenance.json lists each zone's area "
+                     "and sites.")
+    elif selm.get("k_rule", "dispersion") == "dispersion":
         lines.append("For every paddock separately, 40 m block means of the standardised, weighted features were clustered for "
                      "k = 1..`--max-sites` (capped at `floor(interior_ha / --min-ha-per-site)`). Within-stratum dispersion is the "
                      "RMS distance from the cluster centroid in weighted z units. The chosen k is the smallest k that brings "
@@ -1921,7 +2003,7 @@ def write_report(
                      "if none meets the variance target, the smallest k within 0.03 of the best silhouette; otherwise k = 1. "
                      "The full per-paddock table is in `k_selection_by_paddock.csv`.")
     lines.append("")
-    if meta.get("effective_site_separation_m"):
+    if meta.get("effective_site_separation_m") and not (selm.get("design") == "hybrid" or selm.get("mode") == "hybrid"):
         lines.append(f"Site spacing inside a paddock is min(`--site-separation-m` cap, 0.7*sqrt(interior_ha*10000/k)); "
                      f"median across paddocks {float(meta['effective_site_separation_m']):.0f} m.")
         lines.append("")
@@ -1957,8 +2039,8 @@ def write_report(
     if tl and tl.get("available"):
         lines.append(
             f"- Terrain: {tl.get('source')} — {tl.get('paddocks_with_terrain')}/{tl.get('paddocks_in_boundaries')} paddocks; "
-            f"{tl.get('method')} (Gaussian sigma {tl.get('smooth_sigma_m')} m); features `elev_rel` (m, paddock-interior median = 0) "
-            f"and `slope_pct` (%). Paddocks without harvest Elevation re-normalise the other group weights."
+            f"{tl.get('method')} (Gaussian sigma {tl.get('smooth_sigma_m')} m); features `elev_abs` (m, absolute; Copernicus fill where harvest elevation is missing) "
+            f"and `slope_pct` (%). Terrain is absolute (farm-wide), not paddock-centred; paddocks without any terrain re-normalise the other group weights."
         )
     lines.append("")
     lines.append("Weights used (groups, after re-normalising to available data): " + ", ".join(f"{k}={v:.2f}" for k, v in design["group_weights_used"].items()))
@@ -1983,10 +2065,10 @@ def write_report(
         lines.append("- If yield was not supplied, the selection cannot balance yield zones; supply yield monitor data to enable the yield stratum.")
     tlm = meta.get("terrain")
     if tlm and tlm.get("available"):
-        lines.append("- Harvest-GPS elevation is coarse: 10 m cells, ~0.4 m cross-season scatter (99% of cells within 1 m), "
+        lines.append("- Elevation is absolute (metres), 10 m cells, ~0.4 m cross-season scatter (99% of cells within 1 m), "
                      "validated against Copernicus GLO-30 at r = 0.9997 (mean offset +5.4 m). It resolves paddock-scale relief, "
-                     "not centimetre-scale depressions; slope is a 10 m gradient of a 10 m-smoothed surface. Only paddocks with "
-                     "harvest files carry terrain; others use NDVI/barest/soil (and yield where present).")
+                     "not centimetre-scale depressions; slope is a 10 m gradient of a 10 m-smoothed surface. Paddocks without "
+                     "harvest Elevation are filled from Copernicus GLO-30 (offset-matched) so the layer is farm-wide.")
     lines.append("- Design scope: one site per stratum gives coverage of covariate variation; it is not a replicated "
                  "management-zone estimate and no interpolated soil map is implied.")
     lines.append("- Paddocks under `--min-area-ha` (default 5 ha; e.g. feedlots/holding paddocks) were not assigned sites.")
@@ -2003,6 +2085,212 @@ def write_report(
 # --------------------------------------------------------------------------- #
 # Main workflow
 # --------------------------------------------------------------------------- #
+
+def select_hybrid(
+    args: argparse.Namespace,
+    features: dict[str, np.ndarray],
+    design: dict[str, Any],
+    grid: Grid,
+    gdf: gpd.GeoDataFrame,
+    field_names: list[str],
+    interior: np.ndarray,
+    interior_idx: np.ndarray,
+    h: np.ndarray,
+    block_px: int,
+    log_fn=log,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[float], dict[str, Any]]:
+    """Hybrid farm-wide budget: one anchor site per paddock + farm-wide absolute zones.
+
+    Anchors: the most representative pixel of each paddock (k=1, per-paddock design).
+    Extras: E = total_sites - anchors allocated across K farm-wide zones (k-means on 40 m
+    block means of the complete absolute feature groups, yield excluded) in proportion to
+    zone area (largest remainder). Each extra picks the pixel nearest its zone centroid
+    (+ local heterogeneity penalty), keeping a minimum spacing to all already-picked sites.
+    """
+    from sklearn.cluster import KMeans
+
+    z_arrays = design["z_arrays"]
+    total = int(getattr(args, "total_sites", 90) or 90)
+    min_per = int(getattr(args, "min_per_paddock", 1) or 1)
+    h_med = float(np.median(h[interior])) or 1.0
+    hn = h / h_med
+    rows_all, cols_all = np.nonzero(interior)
+    fids = sorted(int(v) for v in np.unique(interior_idx[interior]))
+
+    all_chosen: list[dict[str, Any]] = []
+    pad_meta: dict[int, dict[str, Any]] = {}
+    seps: list[float] = []
+    picked_xy: list[tuple[float, float]] = []
+
+    # ---- anchors (1 per paddock unless min_per_paddock != 1)
+    for fid in fids:
+        mask_f = interior & (interior_idx == fid)
+        npx = int(mask_f.sum())
+        if npx < max(16, block_px * block_px):
+            continue
+        X_f, pd_design = paddock_design(design, features, mask_f)
+        sep = float(args.site_separation_m)
+        chosen_f, _ = pick_sites(
+            features, z_arrays, X_f, mask_f, interior_idx, field_names, grid,
+            k=1, separation_m=sep, one_per_field=False, block_px=block_px,
+            heterogeneity=h, log_fn=lambda m: None,
+        )
+        for s in chosen_f[:1]:
+            s.update({"cluster": 0, "share_pct": 100.0, "anchor": True, "zone_id": 0})
+            all_chosen.append(s)
+            picked_xy.append((s["x"], s["y"]))
+        pad_meta[fid] = {
+            "field_index": fid, "field": field_names[fid - 1],
+            "field_id": str(gdf["field_id"].iloc[fid - 1]),
+            "area_ha": float(gdf.geometry.area.iloc[fid - 1] / 1e4),
+            "interior_ha": npx * args.res_m * args.res_m / 1e4,
+            "groups_used": list(pd_design["paddock_group_weights_used"].keys()),
+            "yield_used": "yield" in pd_design["paddock_features"],
+            "terrain_used": "terrain" in pd_design["paddock_group_weights_used"],
+            "n_sites": len(chosen_f[:1]),
+        }
+        seps.append(sep)
+
+    n_anchor = len(all_chosen)
+    E = max(0, total - n_anchor)
+    zone_rows: list[dict[str, Any]] = []
+    info: dict[str, Any] = {"anchors": n_anchor, "extra_target": E, "farm_zones": 0,
+                            "zone_features": [], "total_target": total}
+
+    if E > 0:
+        # complete absolute groups only (yield is partial & within-paddock relative, so excluded)
+        zone_groups: dict[str, list[str]] = {}
+        for grp, feats in design["group_features"].items():
+            if grp == "yield":
+                continue
+            ok = []
+            for f in feats:
+                arr = features.get(f)
+                if arr is not None and float(np.isfinite(arr[interior]).mean()) >= 0.95:
+                    ok.append(f)
+            if ok:
+                zone_groups[grp] = ok
+        gw = design["group_weights_input"]
+        tot = sum(gw.get(g, 0.0) for g in zone_groups) or 1.0
+        cols = []
+        for grp, feats in zone_groups.items():
+            sub = sum(FEATURE_GROUPS[grp][f] for f in feats)
+            for f in feats:
+                w = (gw.get(grp, 0.0) / tot) * (FEATURE_GROUPS[grp][f] / sub)
+                cols.append((np.sqrt(w) * z_arrays[f])[interior])
+        if cols:
+            X_zone = np.column_stack(cols).astype("float32")
+            keys, _, _ = block_keys(interior, grid, block_px)
+            bkeys, Xb = block_means(X_zone, keys)
+            K = int(args.farm_zones) if getattr(args, "farm_zones", None) else max(2, int(round(total / 3.0)))
+            K = int(min(max(2, K), max(2, len(Xb) // 5)))
+            km = KMeans(n_clusters=K, n_init=10, random_state=42).fit(Xb)
+            labels_px = km.labels_[np.searchsorted(bkeys, keys)]
+            areas = np.bincount(labels_px, minlength=K).astype(float)
+            if E >= K:
+                # at least one extra site per farm-wide zone, remainder by zone area
+                tgt = np.ones(K, dtype=int)
+                raw = (E - K) * areas / areas.sum()
+                add = np.floor(raw).astype(int)
+                tgt += add
+                rem = E - int(tgt.sum())
+                for z in np.argsort(-(raw - add))[:max(0, rem)]:
+                    tgt[z] += 1
+            else:
+                raw = E * areas / areas.sum()
+                tgt = np.floor(raw).astype(int)
+                rem = E - int(tgt.sum())
+                for z in np.argsort(-(raw - tgt))[:max(0, rem)]:
+                    tgt[z] += 1
+            labels_grid = np.full(grid.shape(), -1, dtype=np.int16)
+            labels_grid[rows_all, cols_all] = labels_px.astype(np.int16)
+            info.update({"farm_zones": K, "zone_features": [f for v in zone_groups.values() for f in v],
+                         "zone_groups": list(zone_groups.keys())})
+            for z in range(K):
+                area_ha = float(areas[z]) * args.res_m * args.res_m / 1e4
+                site_ids = []
+                if tgt[z] > 0:
+                    idx_in = np.nonzero(labels_px == z)[0]
+                    Xz = X_zone[idx_in]
+                    d2 = ((Xz - km.cluster_centers_[z]) ** 2).sum(axis=1)
+                    for _ in range(int(tgt[z])):
+                        base_sel = labels_grid == z
+                        cand = base_sel.copy()
+                        sc = np.full(grid.shape(), np.inf, dtype="float32")
+                        sc[rows_all[idx_in], cols_all[idx_in]] = d2
+                        sc = sc + 0.5 * hn
+                        # separation from every already-picked site
+                        tree = cKDTree(np.array(picked_xy)) if picked_xy else None
+                        sep = float(args.site_separation_m)
+                        chosen_rc = None
+                        for attempt in range(3):
+                            cur = cand.copy()
+                            if tree is not None:
+                                rr, cc = np.nonzero(cur)
+                                if rr.size:
+                                    xs = grid.transform.c + (cc + 0.5) * grid.res
+                                    ys = grid.transform.f - (rr + 0.5) * grid.res
+                                    dist, _ = tree.query(np.c_[xs, ys], k=1)
+                                    cur[rr[dist < sep], cc[dist < sep]] = False
+                            if cur.any():
+                                s = np.where(cur, sc, np.inf)
+                                r_, c_ = np.unravel_index(int(np.argmin(s)), s.shape)
+                                chosen_rc = (int(r_), int(c_))
+                                break
+                            sep = sep / 2.0
+                        if chosen_rc is None:
+                            break
+                        r_, c_ = chosen_rc
+                        x, y = grid.xy(r_, c_)
+                        fid = int(interior_idx[r_, c_])
+                        npx_f = int((interior & (interior_idx == fid)).sum())
+                        share = float(((labels_grid == z) & interior & (interior_idx == fid)).sum()) / max(1, npx_f) * 100.0
+                        all_chosen.append({
+                            "row": r_, "col": c_, "x": x, "y": y, "cluster": 0,
+                            "share_pct": round(share, 1), "field_index": fid,
+                            "field": field_names[fid - 1] if 1 <= fid <= len(field_names) else "outside",
+                            "score": float(sc[r_, c_]), "constraints_relaxed": [],
+                            "anchor": False, "zone_id": z + 1,
+                        })
+                        picked_xy.append((x, y))
+                        site_ids.append(f"{x:.0f},{y:.0f}")
+                zone_rows.append({"zone": z + 1, "area_ha": round(area_ha, 1),
+                                  "target_sites": int(tgt[z]), "picked_sites": len(site_ids)})
+
+    # ---- per-paddock bookkeeping and ordering
+    by_field: dict[int, list[dict[str, Any]]] = {}
+    for s in all_chosen:
+        by_field.setdefault(int(s["field_index"]), []).append(s)
+    for fid, items in by_field.items():
+        # anchors first, then extras by zone id
+        items.sort(key=lambda d: (0 if d.get("anchor") else 1, d.get("zone_id", 0)))
+        for j, s in enumerate(items):
+            s["cluster"] = j
+        meta_f = pad_meta.get(fid, {})
+        for s in items:
+            s.update({
+                "paddock_area_ha": meta_f.get("area_ha"),
+                "interior_ha": meta_f.get("interior_ha"),
+                "n_sites_in_paddock": len(items),
+            })
+        if fid in pad_meta:
+            pad_meta[fid]["n_sites"] = len(items)
+    paddock_meta = []
+    for fid, m in pad_meta.items():
+        if m["n_sites"] <= 0:
+            continue
+        paddock_meta.append({
+            "field_index": fid, "field": m["field"], "field_id": m["field_id"],
+            "area_ha": m["area_ha"], "interior_ha": m["interior_ha"], "n_sites": m["n_sites"],
+            "rms1": None, "rms_chosen": None, "k_dispersion": None, "k_area": None,
+            "variance_explained": None, "silhouette": None, "area_capped": False,
+            "groups_used": m["groups_used"], "yield_used": m["yield_used"],
+            "terrain_used": m["terrain_used"],
+        })
+    info["site_count"] = len(all_chosen)
+    return all_chosen, paddock_meta, zone_rows, seps, info
+
+
 def run(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2144,7 +2432,8 @@ def run(args: argparse.Namespace) -> int:
             meta["yield"] = None
         if args.yield_dir and not getattr(args, "no_yield_dem", False):
             log_fn("Building terrain features from harvest Elevation ...")
-            f_t, m_t = fetch_dem_from_yield(args.yield_dir, grid, gdf, field_idx, interior, log_fn=log_fn)
+            f_t, m_t = fetch_dem_from_yield(args.yield_dir, grid, gdf, field_idx, interior,
+                                            fill_copernicus=not getattr(args, "no_dem_fill", False), log_fn=log_fn)
             features.update(f_t)
             meta["terrain"] = m_t
         else:
@@ -2169,111 +2458,120 @@ def run(args: argparse.Namespace) -> int:
     paddock_meta: list[dict[str, Any]] = []
     k_rows: list[dict[str, Any]] = []
     seps: list[float] = []
-    log_fn(f"Per-paddock stratification (block {args.strata_res_m:.0f} m, max {args.max_sites} sites/paddock, k rule={args.k_rule}) ...")
-
-    # Pass 1: geometry and total dispersion (k=1 RMS in weighted z units) per paddock.
-    paddock_data: dict[int, dict[str, Any]] = {}
-    for fid in sorted(int(v) for v in np.unique(fids_all)):
-        mask_f = interior & (interior_idx == fid)
-        npx = int(mask_f.sum())
-        if npx < max(16, block_px * block_px):
-            log_fn(f"  {field_names[fid - 1]}: interior too small ({npx} px) — skipped")
-            continue
-        X_f, pd_design = paddock_design(design, features, mask_f)
-        bkeys, Xb = block_means(X_f, block_keys(mask_f, grid, block_px)[0])
-        centered = Xb - Xb.mean(axis=0)
-        rms1 = float(np.sqrt(np.mean(np.sum(centered * centered, axis=1))))
-        paddock_data[fid] = {
-            "mask": mask_f,
-            "X": X_f,
-            "Xb": Xb,
-            "design_meta": pd_design,
-            "npx": npx,
-            "interior_ha": npx * args.res_m * args.res_m / 1e4,
-            "name": field_names[fid - 1],
-            "fid_str": str(gdf["field_id"].iloc[fid - 1]),
-            "area_ha": float(gdf.geometry.area.iloc[fid - 1] / 1e4),
-            "rms1": rms1,
-        }
-    if args.dispersion_target is not None:
-        disp_target = float(args.dispersion_target)
-    else:
-        disp_target = float(np.median([p["rms1"] for p in paddock_data.values()])) if paddock_data else 0.5
-    log_fn(f"Dispersion target (within-stratum RMS, weighted z): {disp_target:.3f}")
-
-    # Pass 2: choose k per paddock and pick sites.
-    for fid, pd in paddock_data.items():
-        mask_f = pd["mask"]
-        X_f = pd["X"]
-        npx = pd["npx"]
-        interior_ha = pd["interior_ha"]
-        name = pd["name"]
-        fid_str = pd["fid_str"]
-        area_ha = pd["area_ha"]
-        rms1 = pd["rms1"]
-        k_rows_f: list[dict[str, Any]] = []
-        k_area_cap = max(1, int(math.floor(interior_ha / max(args.min_ha_per_site, 0.01))))
-        k_cap = min(args.max_sites, k_area_cap)
-        area_capped = k_cap < args.max_sites
-        k_var, k_area = 1, 1
-        if str(args.n_sites) != "auto":
-            k_f = min(int(args.n_sites), k_cap)
-        else:
-            Xb = pd["Xb"]
-            if len(Xb) < 2:
-                k_f = 1
-            else:
-                k_rows_f, k_f = choose_k(
-                    Xb, max_sites=k_cap,
-                    min_silhouette=args.min_silhouette, min_var_explained=args.min_var_explained,
-                    rule=args.k_rule, dispersion_target=disp_target,
-                    area_ha=area_ha, ha_per_site=args.ha_per_site,
-                )
-                if args.k_rule == "dispersion":
-                    okr = [r["k"] for r in k_rows_f if r["rms"] <= disp_target]
-                    k_var = min(okr) if okr else k_cap
-                    k_area = int(math.ceil(area_ha / args.ha_per_site)) if args.ha_per_site else 1
-            for r in k_rows_f:
-                rr = dict(r)
-                rr["field"] = name
-                rr["field_id"] = fid_str
-                k_rows.append(rr)
-        k_f = max(1, min(k_f, k_cap))
-        sep = min(args.site_separation_m, max(40.0, 0.7 * math.sqrt(interior_ha * 1e4 / max(1, k_f))))
-        seps.append(sep)
-        chosen_f, labels_f = pick_sites(
-            features, z_arrays, X_f, mask_f, interior_idx, field_names, grid,
-            k=k_f, separation_m=sep, one_per_field=False, block_px=block_px, heterogeneity=h,
-            log_fn=lambda m: None,
+    hybrid_info = None
+    zone_rows: list[dict[str, Any]] = []
+    if str(getattr(args, "design", "hybrid")) == "hybrid":
+        all_chosen, paddock_meta, zone_rows, seps, hybrid_info = select_hybrid(
+            args, features, design, grid, gdf, field_names, interior, interior_idx, h, block_px, log_fn=log_fn
         )
-        kchosen = next((r for r in k_rows_f if r.get("chosen")), {})
-        for s in chosen_f:
-            s.update({
-                "paddock_area_ha": area_ha,
-                "interior_ha": interior_ha,
-                "n_sites_in_paddock": len(chosen_f),
+        log_fn(f"Hybrid design: {hybrid_info['anchors']} anchors + {len(all_chosen) - hybrid_info['anchors']} zone sites "
+               f"across {hybrid_info['farm_zones']} farm-wide zones (target {hybrid_info['total_target']})")
+    else:
+        log_fn(f"Per-paddock stratification (block {args.strata_res_m:.0f} m, max {args.max_sites} sites/paddock, k rule={args.k_rule}) ...")
+
+        # Pass 1: geometry and total dispersion (k=1 RMS in weighted z units) per paddock.
+        paddock_data: dict[int, dict[str, Any]] = {}
+        for fid in sorted(int(v) for v in np.unique(fids_all)):
+            mask_f = interior & (interior_idx == fid)
+            npx = int(mask_f.sum())
+            if npx < max(16, block_px * block_px):
+                log_fn(f"  {field_names[fid - 1]}: interior too small ({npx} px) — skipped")
+                continue
+            X_f, pd_design = paddock_design(design, features, mask_f)
+            bkeys, Xb = block_means(X_f, block_keys(mask_f, grid, block_px)[0])
+            centered = Xb - Xb.mean(axis=0)
+            rms1 = float(np.sqrt(np.mean(np.sum(centered * centered, axis=1))))
+            paddock_data[fid] = {
+                "mask": mask_f,
+                "X": X_f,
+                "Xb": Xb,
+                "design_meta": pd_design,
+                "npx": npx,
+                "interior_ha": npx * args.res_m * args.res_m / 1e4,
+                "name": field_names[fid - 1],
+                "fid_str": str(gdf["field_id"].iloc[fid - 1]),
+                "area_ha": float(gdf.geometry.area.iloc[fid - 1] / 1e4),
+                "rms1": rms1,
+            }
+        if args.dispersion_target is not None:
+            disp_target = float(args.dispersion_target)
+        else:
+            disp_target = float(np.median([p["rms1"] for p in paddock_data.values()])) if paddock_data else 0.5
+        log_fn(f"Dispersion target (within-stratum RMS, weighted z): {disp_target:.3f}")
+
+        # Pass 2: choose k per paddock and pick sites.
+        for fid, pd in paddock_data.items():
+            mask_f = pd["mask"]
+            X_f = pd["X"]
+            npx = pd["npx"]
+            interior_ha = pd["interior_ha"]
+            name = pd["name"]
+            fid_str = pd["fid_str"]
+            area_ha = pd["area_ha"]
+            rms1 = pd["rms1"]
+            k_rows_f: list[dict[str, Any]] = []
+            k_area_cap = max(1, int(math.floor(interior_ha / max(args.min_ha_per_site, 0.01))))
+            k_cap = min(args.max_sites, k_area_cap)
+            area_capped = k_cap < args.max_sites
+            k_var, k_area = 1, 1
+            if str(args.n_sites) != "auto":
+                k_f = min(int(args.n_sites), k_cap)
+            else:
+                Xb = pd["Xb"]
+                if len(Xb) < 2:
+                    k_f = 1
+                else:
+                    k_rows_f, k_f = choose_k(
+                        Xb, max_sites=k_cap,
+                        min_silhouette=args.min_silhouette, min_var_explained=args.min_var_explained,
+                        rule=args.k_rule, dispersion_target=disp_target,
+                        area_ha=area_ha, ha_per_site=args.ha_per_site,
+                    )
+                    if args.k_rule == "dispersion":
+                        okr = [r["k"] for r in k_rows_f if r["rms"] <= disp_target]
+                        k_var = min(okr) if okr else k_cap
+                        k_area = int(math.ceil(area_ha / args.ha_per_site)) if args.ha_per_site else 1
+                for r in k_rows_f:
+                    rr = dict(r)
+                    rr["field"] = name
+                    rr["field_id"] = fid_str
+                    k_rows.append(rr)
+            k_f = max(1, min(k_f, k_cap))
+            sep = min(args.site_separation_m, max(40.0, 0.7 * math.sqrt(interior_ha * 1e4 / max(1, k_f))))
+            seps.append(sep)
+            chosen_f, labels_f = pick_sites(
+                features, z_arrays, X_f, mask_f, interior_idx, field_names, grid,
+                k=k_f, separation_m=sep, one_per_field=False, block_px=block_px, heterogeneity=h,
+                log_fn=lambda m: None,
+            )
+            kchosen = next((r for r in k_rows_f if r.get("chosen")), {})
+            for s in chosen_f:
+                s.update({
+                    "paddock_area_ha": area_ha,
+                    "interior_ha": interior_ha,
+                    "n_sites_in_paddock": len(chosen_f),
+                })
+            all_chosen.extend(chosen_f)
+            paddock_meta.append({
+                "field_index": fid,
+                "field": name,
+                "field_id": fid_str,
+                "area_ha": round(area_ha, 1),
+                "interior_ha": round(interior_ha, 1),
+                "n_sites": len(chosen_f),
+                "rms1": round(rms1, 3),
+                "rms_chosen": None if not kchosen else round(float(kchosen["rms"]), 3),
+                "k_dispersion": k_var,
+                "k_area": k_area,
+                "variance_explained": kchosen.get("variance_explained"),
+                "silhouette": kchosen.get("silhouette"),
+                "area_capped": area_capped,
+                "groups_used": list(pd["design_meta"]["paddock_group_weights_used"].keys()),
+                "yield_used": "yield" in pd["design_meta"]["paddock_features"],
+                "terrain_used": "terrain" in pd["design_meta"]["paddock_group_weights_used"],
             })
-        all_chosen.extend(chosen_f)
-        paddock_meta.append({
-            "field_index": fid,
-            "field": name,
-            "field_id": fid_str,
-            "area_ha": round(area_ha, 1),
-            "interior_ha": round(interior_ha, 1),
-            "n_sites": len(chosen_f),
-            "rms1": round(rms1, 3),
-            "rms_chosen": None if not kchosen else round(float(kchosen["rms"]), 3),
-            "k_dispersion": k_var,
-            "k_area": k_area,
-            "variance_explained": kchosen.get("variance_explained"),
-            "silhouette": kchosen.get("silhouette"),
-            "area_capped": area_capped,
-            "groups_used": list(pd["design_meta"]["paddock_group_weights_used"].keys()),
-            "yield_used": "yield" in pd["design_meta"]["paddock_features"],
-            "terrain_used": "terrain" in pd["design_meta"]["paddock_group_weights_used"],
-        })
-        log_fn(f"  {name}: {len(chosen_f)} site(s) — rms {rms1:.2f}->{_fmt(kchosen.get('rms'), 2)} (target {disp_target:.2f}), "
-               f"k_var={k_var}, k_area={k_area}, area {area_ha:.0f} ha, interior {interior_ha:.0f} ha, spacing {sep:.0f} m")
+            log_fn(f"  {name}: {len(chosen_f)} site(s) — rms {rms1:.2f}->{_fmt(kchosen.get('rms'), 2)} (target {disp_target:.2f}), "
+                   f"k_var={k_var}, k_area={k_area}, area {area_ha:.0f} ha, interior {interior_ha:.0f} ha, spacing {sep:.0f} m")
     if not all_chosen:
         raise SystemExit("no sites could be placed (check boundary size and headland/plot radius)")
 
@@ -2288,24 +2586,44 @@ def run(args: argparse.Namespace) -> int:
                    coverage=coverage, farm=farm, has_yield=meta.get("yield") is not None, yield_title=y_title)
 
     meta["design"] = {k: v for k, v in design.items() if k != "z_arrays"}
-    meta["selection"] = {
-        "mode": "per_paddock",
-        "k_rule": args.k_rule,
-        "max_sites_per_paddock": args.max_sites,
-        "min_ha_per_site": args.min_ha_per_site,
-        "ha_per_site": args.ha_per_site,
-        "dispersion_target": round(disp_target, 4),
-        "dispersion_target_rule": "farm median of per-paddock k=1 RMS (weighted z)" if args.dispersion_target is None else "user supplied",
-        "min_silhouette": args.min_silhouette,
-        "min_var_explained": args.min_var_explained,
-        "strata_res_m": args.strata_res_m,
-        "site_separation_m_cap": args.site_separation_m,
-        "k_selection_rows": k_rows,
-        "paddock_summary": paddock_rows,
-        "note": "Each paddock is clustered independently; k tracks that paddock's absolute dispersion and area; group weights renormalise per paddock when a group (yield, terrain) is absent.",
-        "paddock_design": {m["field_id"]: {"groups_used": m.get("groups_used"), "yield_used": m.get("yield_used"),
-                                            "terrain_used": m.get("terrain_used")} for m in paddock_meta},
-    }
+    if hybrid_info is not None:
+        meta["selection"] = {
+            "mode": "hybrid",
+            "design": "hybrid",
+            "total_sites_target": hybrid_info["total_target"],
+            "anchors": hybrid_info["anchors"],
+            "extra_sites": len(all_chosen) - hybrid_info["anchors"],
+            "min_per_paddock": args.min_per_paddock,
+            "farm_zones": hybrid_info["farm_zones"],
+            "zone_features": hybrid_info.get("zone_features", []),
+            "zone_groups": hybrid_info.get("zone_groups", []),
+            "site_separation_m_cap": args.site_separation_m,
+            "zone_rows": zone_rows,
+            "strata_res_m": args.strata_res_m,
+            "paddock_summary": paddock_rows,
+            "note": "Hybrid farm-wide budget: one anchor site per paddock plus extra sites allocated across farm-wide absolute zones in proportion to zone area. Yield is excluded from zone definition (partial coverage, within-paddock relative); group weights renormalise per paddock when a group is absent.",
+            "paddock_design": {m["field_id"]: {"groups_used": m.get("groups_used"), "yield_used": m.get("yield_used"),
+                                                "terrain_used": m.get("terrain_used")} for m in paddock_meta},
+        }
+    else:
+        meta["selection"] = {
+            "mode": "per_paddock",
+            "k_rule": args.k_rule,
+            "max_sites_per_paddock": args.max_sites,
+            "min_ha_per_site": args.min_ha_per_site,
+            "ha_per_site": args.ha_per_site,
+            "dispersion_target": round(disp_target, 4),
+            "dispersion_target_rule": "farm median of per-paddock k=1 RMS (weighted z)" if args.dispersion_target is None else "user supplied",
+            "min_silhouette": args.min_silhouette,
+            "min_var_explained": args.min_var_explained,
+            "strata_res_m": args.strata_res_m,
+            "site_separation_m_cap": args.site_separation_m,
+            "k_selection_rows": k_rows,
+            "paddock_summary": paddock_rows,
+            "note": "Each paddock is clustered independently; k tracks that paddock's absolute dispersion and area; group weights renormalise per paddock when a group (yield, terrain) is absent.",
+            "paddock_design": {m["field_id"]: {"groups_used": m.get("groups_used"), "yield_used": m.get("yield_used"),
+                                                "terrain_used": m.get("terrain_used")} for m in paddock_meta},
+        }
     meta["effective_site_separation_m"] = round(float(np.median(seps)), 1) if seps else None
     meta["sites"] = sites.drop(columns="geometry").to_dict(orient="records")
     meta["outputs"] = {
@@ -2397,6 +2715,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--headland-m", type=float, default=20.0)
     s.add_argument("--plot-radius-m", type=float, default=20.0)
     s.add_argument("--site-separation-m", type=float, default=250.0, help="cap on site spacing inside a paddock (m)")
+    s.add_argument("--design", choices=["hybrid", "per_paddock"], default="hybrid",
+                   help="hybrid: fixed farm total (1 anchor per paddock + farm-wide absolute zones); per_paddock: legacy k per paddock")
+    s.add_argument("--total-sites", type=int, default=90, help="hybrid target total sites across the farm")
+    s.add_argument("--farm-zones", type=int, default=None, help="hybrid: number of farm-wide zones (default round(total/3))")
+    s.add_argument("--min-per-paddock", type=int, default=1, help="hybrid: anchor sites per paddock")
     s.add_argument("--k-rule", choices=["dispersion", "silhouette"], default="dispersion",
                    help="dispersion: within-stratum RMS target + area floor (default); silhouette: legacy rule")
     s.add_argument("--dispersion-target", type=float, default=None,
@@ -2417,8 +2740,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yield-max-t-ha", type=float, default=15.0, help="drop yield points above this (glitch filter)")
     s.add_argument("--yield-min-coverage", type=float, default=0.8, help="min fraction of paddock interior with yield to use it")
     s.add_argument("--yield-fill-m", type=float, default=30.0, help="fill yield cell gaps up to this distance inside the paddock")
+    s.add_argument("--no-dem-fill", action="store_true",
+                   help="do not fill paddocks without harvest Elevation from Copernicus GLO-30")
     s.add_argument("--no-yield-dem", action="store_true",
-                   help="do not derive terrain (elev_rel, slope_pct) from harvest Elevation even when --yield-dir is given")
+                   help="do not derive terrain (elev_abs, slope_pct) from harvest Elevation even when --yield-dir is given")
     s.add_argument("--skip-yield", action="store_true",
                    help="ignore yield inputs (also drops cached yield when reusing features) — for matched no-yield baselines")
     s.add_argument("--reuse-features", action="store_true", help="reuse features.npz from a previous run in --out")
