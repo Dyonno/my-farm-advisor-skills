@@ -25,13 +25,12 @@ Expected artifacts in the output directory:
 - `report.md`, `provenance.json`
 - `cache/` (NDVI scene arrays, blue band, barest-earth tile index, SLGA clips) — reusable on rerun
 
-The run above (farm-wide zone design, 90-site budget, absolute layers, harvest DEM + CopDEM fill,
-NDVI 2022-2026) returned **90 sites across 33 paddocks** (7 small paddocks received none;
-per-paddock counts: 10 paddocks ×1, 9 ×2, 7 ×3, 1 ×4, 2 ×5, 2 ×6, 1 ×7, 1 ×8), all inside
-paddock interiors, ≥51 m from the boundary and ≥252 m apart. The 30 farm-wide absolute zones each
-hold 2-5 sites (2:11 zones, 3:10, 4:7, 5:2); zones are k-means of 40 m block means on NDVI,
-barest, soil, absolute elevation and slope (yield excluded), and explain ~71% of weighted
-covariate variance. Terrain is complete: 21 paddocks from harvest Elevation, 19 CopDEM fill
-(offset +5.44 m; r = 0.9997, 0.48 m SD). Weights: NDVI 0.30 / barest 0.17 / soil 0.21 / yield
-0.17 / terrain 0.15. `--design hybrid` keeps a paddock anchor, `--design per_paddock` the earlier
-k-per-paddock design (91 sites with absolute terrain).
+The run above (farm-wide zone design, 90-site budget, 36 m headland, absolute layers, harvest DEM
++ CopDEM fill, NDVI 2022-2026, farm-relative yield in masked k-means) returned **90 sites across
+31 paddocks** (9 paddocks received none) in **8 farm-wide zones** (K chosen by inertia elbow over
+k=2..24; 52% weighted covariate variance explained; zone sizes 30-146 ha; 4-17 sites per zone),
+all inside paddock interiors, ≥61 m from the boundary and ≥250 m apart. Zone features: NDVI
+median/p10/p90/CV, barest blue, clay, sand, SOC, pH, CEC, elevation, slope, yield_farm (yield_farm
+covers 21/40 paddocks and 70% of interior; blocks without it use the other features with weights
+re-normalised). Weights: NDVI 0.30 / barest 0.17 / soil 0.21 / yield_farm 0.17 / terrain 0.15.
+`--design hybrid` adds paddock anchors; `--design per_paddock` is the earlier k-per-paddock design.

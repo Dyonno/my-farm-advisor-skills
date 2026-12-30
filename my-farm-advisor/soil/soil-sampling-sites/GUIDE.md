@@ -164,14 +164,19 @@ records sources, coverage, the alignment offset and per-paddock stats.
 ### 6b. Farm-wide zone design (default)
 
 `--design zones` (default) allocates a fixed farm budget across farm-wide zones with no paddock
-anchors (all input pixels and sites are restricted to paddock interiors):
+anchors (all input pixels and sites are restricted to paddock interiors; interior erosion is
+`--headland-m` default 36 m + 20 m plot radius = 56 m):
 
-- `--total-sites` (default 90) allocated across `--farm-zones` zones (default round(total/3) = 30),
-  at least one site per zone and the remainder by zone area (here 2-5 sites per zone);
-- farm-wide zones: k-means on 40 m block means over the whole interior, using the **complete
-  absolute** feature groups (NDVI, barest-earth, soil, elevation, slope); `yield` is excluded
-  because it is partial and within-paddock relative. Number of zones `--farm-zones` (default
-  round(total/3), 30 here);
+- `--total-sites` (default 90) allocated across K zones, at least one site per zone and the
+  remainder by zone area. K is chosen by an inertia elbow (max distance to chord, Kneedle-style)
+  over masked k-means fits k=2..24 unless `--farm-zones` is set (here K=8, 52% weighted variance
+  explained; 4-17 sites per zone). Diagnostics are stored in `selection.k_diagnostics`; this
+  replaces the old round(total/3) rule;
+- farm-wide zones: **masked k-means** on 40 m block means over the whole interior using NDVI,
+  barest-earth, soil, elevation, slope and **`yield_farm`** (farm crop-season standardised yield,
+  averaged over seasons: between + within paddock). Blocks without yield are assigned using the
+  other features with weights re-normalised (no imputation; yield covers 21/40 paddocks, 70% of
+  interior). K chosen by inertia elbow over k=2..24 (`--farm-zones` overrides);
 - extras apportioned by zone area (largest remainder), with at least one per zone when extras
   allow (here 50 extras over 30 zones → 10 ×1, 20 ×2);
 - within a zone each site is the pixel nearest the zone centroid (± local heterogeneity penalty),
@@ -243,8 +248,9 @@ constraints_relaxed, lon, lat` plus one column per feature (`ndvi_median`, `ndvi
 supplied). `stratum_share_pct` is the share of that paddock's interior in the site's stratum.
 `zone_id` is present for hybrid runs (0 = paddock anchor; >0 = farm-wide zone).
 `elev_abs` and `slope_pct` are absolute and complete (CopDEM fill where harvest data is absent).
-When `--yield-dir` is used the `yield` column is the multi-year relative index (z units); when
-`--yield-file` is used it is physical t/ha.
+When `--yield-dir` is used the `yield` column is the multi-year within-paddock relative index
+(z units) and `yield_farm` is the farm-relative index used in zones; when `--yield-file` is used
+it is physical t/ha.
 
 `paddock_summary.csv` columns: `field, field_id, area_ha, interior_ha, n_sites, rms1,
 rms_chosen, k_dispersion, k_area, variance_explained, silhouette, min_site_boundary_dist_m`.
@@ -270,8 +276,10 @@ parameters.
 8. With harvest elevation: `terrain.paddocks_with_terrain` is 40/40 with CopDEM fill (21 harvest,
    19 filled); `terrain.copernicus_fill.offset_m_applied` is ~+5.4 m; every site has finite
    `elev_abs`/`slope_pct`. Spot-check one paddock's DEM against Copernicus GLO-30 (r > 0.99).
-9. Hybrid runs: `selection.mode=hybrid`, `selection.zone_rows` sums to `extra_sites`, every zone
-   has ≥1 site, `sites.csv` has `zone_id`, and total sites equal `--total-sites` (90 here).
+9. Zone/hybrid runs: `selection.mode=zones|hybrid`, `selection.zone_rows` sums to total sites,
+   every zone has ≥1 site, `sites.csv` has `zone_id`, total sites equal `--total-sites` (90 here),
+   `selection.k_diagnostics` shows the K sweep, and terrain/yield features plus weights are listed
+   in `selection.zone_features` / `zone_weights`.
 
 ## Gotchas learned in development
 

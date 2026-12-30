@@ -1086,6 +1086,157 @@ def fetch_yield_dir(
     return feats, meta
 
 
+
+def fetch_yield_farm_feature(
+    yield_dir: str | Path,
+    grid: Grid,
+    gdf_fields: gpd.GeoDataFrame,
+    field_idx: np.ndarray,
+    interior: np.ndarray,
+    *,
+    max_t_ha: float = 15.0,
+    fill_m: float = 30.0,
+    min_coverage: float = 0.8,
+    log_fn=log,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Farm-relative yield feature ``yield_farm`` for farm-wide zone definition.
+
+    For each crop-season, valid 10 m cell yields from *all* paddocks are standardised to the
+    farm crop-season median/IQR (not paddock-relative), so between- and within-paddock
+    differences are retained. Crop z values are averaged within a paddock-season (multi-crop
+    years), then seasons are averaged per cell. Paddocks without yield stay NaN and are handled
+    by masked clustering (no imputation).
+    """
+    import pyogrio
+    from pyproj import Transformer
+
+    ydir = Path(yield_dir)
+    files = sorted(ydir.rglob("*.shp"))
+    if not files:
+        return {}, {"available": False}
+    id_to_idx = {str(v): i + 1 for i, v in enumerate(gdf_fields["field_id"])}
+    recs = []
+    for shp in files:
+        js = sorted(shp.parent.glob(shp.stem + "*.json"))
+        meta: dict[str, Any] = {}
+        if js:
+            try:
+                meta = json.loads(js[0].read_text())
+            except Exception:
+                meta = {}
+        fid = str(meta.get("FieldId", ""))
+        season = meta.get("CropSeason")
+        if fid not in id_to_idx or season is None:
+            continue
+        recs.append({"shp": shp, "fid": id_to_idx[fid], "season": int(season),
+                     "crop": str(meta.get("CropName") or "unknown")})
+    if not recs:
+        return {}, {"available": False}
+
+    tr = Transformer.from_crs("EPSG:4326", grid.crs, always_xy=True)
+    gx0, gy_bottom, gx1, gy_top = grid.bounds
+    cells: dict[tuple[int, int, str], pd.DataFrame] = {}
+    for rec in recs:
+        fid = rec["fid"]
+        mask_f = interior & (field_idx == fid)
+        if mask_f.sum() == 0:
+            continue
+        df = pyogrio.read_dataframe(rec["shp"], columns=["VRYIELDMAS"])
+        if len(df) == 0:
+            continue
+        y = df["VRYIELDMAS"].to_numpy(dtype="float64")
+        X, Y = tr.transform(df.geometry.x.to_numpy(dtype="float64"), df.geometry.y.to_numpy(dtype="float64"))
+        ok = np.isfinite(y) & (y > 0) & (y <= max_t_ha) & (X >= gx0) & (X <= gx1) & (Y >= gy_bottom) & (Y <= gy_top)
+        if not ok.any():
+            continue
+        row = np.floor((grid.transform.f - Y[ok]) / grid.res).astype(int)
+        col = np.floor((X[ok] - grid.transform.c) / grid.res).astype(int)
+        ok2 = (row >= 0) & (row < grid.height) & (col >= 0) & (col < grid.width)
+        if not ok2.any():
+            continue
+        g = (pd.DataFrame({"row": row[ok2], "col": col[ok2], "y": y[ok][ok2]})
+             .groupby(["row", "col"], as_index=False)["y"].mean())
+        g = g.loc[mask_f[g["row"].to_numpy(), g["col"].to_numpy()]]
+        if len(g) >= 4:
+            cells[(fid, rec["season"], rec["crop"])] = g
+
+    if not cells:
+        return {}, {"available": False}
+    # farm crop-season distribution over all cell yields
+    by_sc: dict[tuple[int, str], list[np.ndarray]] = {}
+    for (fid, season, crop), g in cells.items():
+        by_sc.setdefault((season, crop), []).append(g["y"].to_numpy(dtype="float64"))
+    norm: dict[tuple[int, str], tuple[float, float]] = {}
+    for key, arrs in by_sc.items():
+        v = np.concatenate(arrs)
+        v = v[np.isfinite(v)]
+        if v.size < 10:
+            continue
+        med = float(np.median(v)); q25, q75 = np.percentile(v, [25, 75])
+        iqr = float(q75 - q25) or float(np.std(v)) or 1.0
+        norm[key] = (med, iqr)
+
+    feats = {"yield_farm": np.full(grid.shape(), np.nan, dtype="float32")}
+    stats: dict[str, Any] = {}
+    by_fid: dict[int, list[tuple[int, str]]] = {}
+    for (fid, season, crop) in cells:
+        by_fid.setdefault(fid, []).append((season, crop))
+    for fid, scs in sorted(by_fid.items()):
+        mask_f = interior & (field_idx == fid)
+        npx = int(mask_f.sum())
+        if npx == 0:
+            continue
+        acc = np.zeros(grid.shape(), dtype="float32")
+        acc_n = np.zeros(grid.shape(), dtype="int16")
+        seasons = sorted({s for s, _ in scs})
+        for season in seasons:
+            parts = []
+            for crop in sorted({c for s, c in scs if s == season}):
+                g = cells.get((fid, season, crop))
+                if g is None or (season, crop) not in norm:
+                    continue
+                med, iqr = norm[(season, crop)]
+                z = np.clip((g["y"].to_numpy(dtype="float64") - med) / iqr, -3.5, 3.5)
+                parts.append(pd.DataFrame({"row": g["row"].to_numpy(), "col": g["col"].to_numpy(), "z": z}))
+            if parts:
+                sc = pd.concat(parts, ignore_index=True).groupby(["row", "col"], as_index=False)["z"].mean()
+                rr = sc["row"].to_numpy(); cc = sc["col"].to_numpy()
+                acc[rr, cc] += sc["z"].to_numpy(dtype="float32")
+                acc_n[rr, cc] += 1
+        have = acc_n > 0
+        cov = float((have & mask_f).sum()) / max(1, npx)
+        used = cov >= min_coverage
+        if used:
+            vals = acc / np.maximum(acc_n, 1)
+            if fill_m and fill_m > 0:
+                miss = mask_f & ~have
+                if miss.any():
+                    rr, cc = np.nonzero(have & mask_f)
+                    if len(rr):
+                        tree = cKDTree(np.c_[cc, rr] * grid.res)
+                        q = np.argwhere(miss)
+                        dist, ind = tree.query(np.c_[q[:, 1], q[:, 0]] * grid.res, k=1)
+                        okf = dist <= fill_m
+                        vals[q[okf, 0], q[okf, 1]] = vals[rr[ind[okf]], cc[ind[okf]]]
+            feats["yield_farm"][mask_f] = vals[mask_f]
+        stats[str(gdf_fields["field_id"].iloc[fid - 1])] = {
+            "field": str(gdf_fields["field"].iloc[fid - 1]), "coverage": round(cov, 3),
+            "used": used, "seasons": [int(v) for v in seasons],
+        }
+    meta = {
+        "available": True,
+        "source": "Deere harvest archive (farm-relative)",
+        "feature_kind": "farm_relative_yield_index",
+        "description": "mean across seasons of 10 m cell yield standardised to the FARM crop-season median/IQR (z); retains between- and within-paddock differences",
+        "features": ["yield_farm"],
+        "paddocks_with_yield": sum(1 for v in stats.values() if v["used"]),
+        "paddocks_in_boundaries": int(len(gdf_fields)),
+        "field_stats": stats,
+    }
+    log_fn(f"Farm-relative yield: {meta['paddocks_with_yield']}/{len(gdf_fields)} paddocks")
+    return feats, meta
+
+
 def fetch_dem_from_yield(
     yield_dir: str | Path,
     grid: Grid,
@@ -2055,8 +2206,13 @@ def write_report(
             lines.append(f"**Farm-wide zone design (no anchors).** {selm.get('total_sites_target')} sites allocated across "
                          f"**{selm.get('farm_zones')} farm-wide absolute zones** in proportion to zone area (largest remainder, "
                          "minimum one per zone). Zones are k-means clusters of 40 m block means over the whole farm using the "
-                         "complete **absolute** layers (" + ", ".join(selm.get("zone_features", [])) + "); yield is excluded "
-                         "(partial, within-paddock relative). Zones may span paddocks; per-paddock counts are an outcome and "
+                         "complete **absolute** layers (" + ", ".join(selm.get("zone_features", [])) + "); "
+                         + ("farm-relative yield (`yield_farm`, farm crop-season standardised) is included via masked k-means — "
+                            "blocks without yield use the remaining features with weights re-normalised, no imputation. "
+                            if selm.get("yield_farm_in_zones") else
+                            "yield is not included in zone definition. ")
+                         + f"Zone count: {selm.get('k_method') or 'n/a'}. "
+                         "Zones may span paddocks; per-paddock counts are an outcome and "
                          "may be zero. Within a zone each site is a pixel nearest the zone centroid (plus a local-heterogeneity "
                          "penalty), keeping at least " + str(_fmt(selm.get("site_separation_m_cap"), 0)) + " m from every other "
                          "site, relaxing by half if needed. `zone_rows` in provenance.json lists each zone's area and sites.")
@@ -2174,6 +2330,57 @@ def write_report(
 # Main workflow
 # --------------------------------------------------------------------------- #
 
+
+def kmeans_masked(X: np.ndarray, obs: np.ndarray, w: np.ndarray, k: int, *,
+                  seed: int = 42, n_init: int = 4, max_iter: int = 100):
+    """K-means with per-row missing features (never imputes; re-normalises weights).
+
+    Distance for row i to centre c = sum_j obs_ij * w_j * (x_ij - c_cj)^2 / sum_j obs_ij * w_j
+    i.e. the weighted mean squared difference over the features available for that block.
+    Centroids update from observed entries only. Initialisation fills missing values with the
+    observed column mean for sklearn KMeans, then EM-style refinement uses the masked distance.
+    Returns (inertia, labels, centres, min_dist).
+    """
+    from sklearn.cluster import KMeans
+
+    X = np.asarray(X, dtype="float64")
+    obs = np.asarray(obs, dtype=bool)
+    w = np.asarray(w, dtype="float64")
+    w = w / (w.sum() or 1.0)
+    n, F = X.shape
+    colmean = np.zeros(F)
+    for j in range(F):
+        m = obs[:, j]
+        colmean[j] = float(X[m, j].mean()) if m.any() else 0.0
+    Ximp = X.copy()
+    for j in range(F):
+        Ximp[~obs[:, j], j] = colmean[j]
+    wsum = obs @ w
+    best = None
+    for it in range(max(1, n_init)):
+        lab = KMeans(n_clusters=k, n_init=1, random_state=seed + it).fit_predict(Ximp)
+        C = np.zeros((k, F))
+        dist = np.zeros((n, k))
+        for _ in range(max_iter):
+            for j in range(F):
+                m = obs[:, j]
+                xj = X[:, j]
+                for c in range(k):
+                    sel = (lab == c) & m
+                    C[c, j] = xj[sel].mean() if sel.any() else colmean[j]
+            for c in range(k):
+                dist[:, c] = np.where(obs, (X - C[c]) ** 2, 0.0) @ w / np.maximum(wsum, 1e-9)
+            new = dist.argmin(axis=1)
+            if np.array_equal(new, lab):
+                break
+            lab = new
+        mind = dist.min(axis=1)
+        inertia = float(mind.sum())
+        if best is None or inertia < best[0]:
+            best = (inertia, lab.copy(), C.copy(), mind.copy())
+    return best
+
+
 def select_hybrid(
     args: argparse.Namespace,
     features: dict[str, np.ndarray],
@@ -2251,7 +2458,7 @@ def select_hybrid(
                             "zone_features": [], "total_target": total}
 
     if E > 0:
-        # complete absolute groups only (yield is partial & within-paddock relative, so excluded)
+        # zone features: complete absolute groups + farm-relative yield where present
         zone_groups: dict[str, list[str]] = {}
         for grp, feats in design["group_features"].items():
             if grp == "yield":
@@ -2264,24 +2471,81 @@ def select_hybrid(
             if ok:
                 zone_groups[grp] = ok
         gw = design["group_weights_input"]
-        tot = sum(gw.get(g, 0.0) for g in zone_groups) or 1.0
-        cols = []
+        zone_feats: list[str] = []
+        zone_w: list[float] = []
         for grp, feats in zone_groups.items():
             sub = sum(FEATURE_GROUPS[grp][f] for f in feats)
             for f in feats:
-                w = (gw.get(grp, 0.0) / tot) * (FEATURE_GROUPS[grp][f] / sub)
-                cols.append((np.sqrt(w) * z_arrays[f])[interior])
-        if cols:
-            X_zone = np.column_stack(cols).astype("float32")
+                zone_feats.append(f)
+                zone_w.append(float(gw.get(grp, 0.0)) * (FEATURE_GROUPS[grp][f] / sub))
+        yf = features.get("yield_farm")
+        has_yf = yf is not None and float(np.isfinite(yf[interior]).mean()) >= 0.30
+        if has_yf:
+            zone_feats.append("yield_farm")
+            zone_w.append(float(gw.get("yield", 0.17)))
+        zone_w_arr = np.asarray(zone_w, dtype=float)
+        if zone_feats:
+            rows_all, cols_all = np.nonzero(interior)
+            Zcols = []
+            for f in zone_feats:
+                if f == "yield_farm":
+                    arr = features["yield_farm"].astype("float32")
+                    fin = np.isfinite(arr[interior])
+                    vals = arr[interior][fin]
+                    med = float(np.median(vals)); q25, q75 = np.percentile(vals, [25, 75])
+                    iqr = float(q75 - q25) or float(np.std(vals)) or 1.0
+                    z = np.clip((arr - med) / iqr, -3.5, 3.5).astype("float32")
+                    z = np.where(np.isfinite(arr), z, np.nan)
+                else:
+                    z = z_arrays[f]
+                Zcols.append(z[rows_all, cols_all])
+            Zpix = np.column_stack(Zcols).astype("float32")
             keys, _, _ = block_keys(interior, grid, block_px)
-            bkeys, Xb = block_means(X_zone, keys)
-            K = int(args.farm_zones) if getattr(args, "farm_zones", None) else max(2, int(round(total / 3.0)))
+            uniq, inv = np.unique(keys, return_inverse=True)
+            nb = len(uniq); F = len(zone_feats)
+            Xb = np.zeros((nb, F), dtype="float32")
+            obs = np.zeros((nb, F), dtype=bool)
+            for j in range(F):
+                v = Zpix[:, j]
+                fin = np.isfinite(v)
+                sums = np.bincount(inv, weights=np.where(fin, v, 0).astype(float), minlength=nb)
+                cnt = np.bincount(inv, weights=fin.astype(float), minlength=nb)
+                tot_b = np.bincount(inv, minlength=nb)
+                Xb[:, j] = sums / np.maximum(cnt, 1)
+                obs[:, j] = (cnt / np.maximum(tot_b, 1)) >= 0.8
+
+            # ---- zone count: statistical diagnostics (elbow) unless user supplied
+            k_diag: list[dict[str, Any]] = []
+            if getattr(args, "farm_zones", None):
+                K = int(args.farm_zones)
+                kmethod = "user supplied"
+            else:
+                kmax = int(min(24, max(3, total // 3)))
+                colmean = np.zeros(F)
+                for j in range(F):
+                    m = obs[:, j]
+                    colmean[j] = float(Xb[m, j].mean()) if m.any() else 0.0
+                wsum = obs @ zone_w_arr
+                total_ss = float((np.where(obs, (Xb - colmean) ** 2, 0.0) @ zone_w_arr / np.maximum(wsum, 1e-9)).sum()) or 1.0
+                for kk in range(2, kmax + 1):
+                    inert_i, _lab, _C, _mind = kmeans_masked(Xb, obs, zone_w_arr, kk, seed=42, n_init=2, max_iter=60)
+                    k_diag.append({"k": kk, "inertia": round(float(inert_i), 4),
+                                   "var_explained": round(float(1 - inert_i / total_ss), 4)})
+                ks_arr = np.array([d["k"] for d in k_diag], dtype=float)
+                ys = np.array([d["inertia"] for d in k_diag], dtype=float)
+                dx = ks_arr[-1] - ks_arr[0]
+                dy = ys[-1] - ys[0]
+                xn = (ks_arr - ks_arr[0]) / (dx if abs(dx) > 1e-12 else 1.0)
+                yn = (ys - ys[0]) / (dy if abs(dy) > 1e-12 else 1.0)
+                dist_line = np.abs(yn - xn) / np.sqrt(2.0)
+                K = int(ks_arr[int(np.argmax(dist_line))])
+                kmethod = "inertia elbow (max distance to chord, Kneedle-style) over k=2..%d" % kmax
+                log_fn("Zone count diagnostics: " + ", ".join(f"k={d['k']}: var={d['var_explained']:.2f}" for d in k_diag))
             K = int(min(max(2, K), max(2, len(Xb) // 5)))
-            km = KMeans(n_clusters=K, n_init=10, random_state=42).fit(Xb)
-            labels_px = km.labels_[np.searchsorted(bkeys, keys)]
+            inert_f, labels_block, centers, mind_block = kmeans_masked(Xb, obs, zone_w_arr, K, seed=42, n_init=6, max_iter=100)
+            labels_px = labels_block[inv]
             areas = np.bincount(labels_px, minlength=K).astype(float)
             if E >= K:
-                # at least one extra site per farm-wide zone, remainder by zone area
                 tgt = np.ones(K, dtype=int)
                 raw = (E - K) * areas / areas.sum()
                 add = np.floor(raw).astype(int)
@@ -2297,22 +2561,29 @@ def select_hybrid(
                     tgt[z] += 1
             labels_grid = np.full(grid.shape(), -1, dtype=np.int16)
             labels_grid[rows_all, cols_all] = labels_px.astype(np.int16)
-            info.update({"farm_zones": K, "zone_features": [f for v in zone_groups.values() for f in v],
-                         "zone_groups": list(zone_groups.keys()), "zone_labels": labels_grid})
+            info.update({"farm_zones": K, "zone_features": zone_feats,
+                         "zone_groups": list(zone_groups.keys()) + (["yield_farm"] if has_yf else []),
+                         "zone_labels": labels_grid, "k_method": kmethod, "k_diagnostics": k_diag,
+                         "zone_weights": {f: round(float(w), 3) for f, w in zip(zone_feats, zone_w_arr)},
+                         "yield_farm_in_zones": has_yf,
+                         "yield_farm_coverage": round(float(np.isfinite(yf[interior]).mean()), 3) if yf is not None else 0.0})
+            # pixel distance to zone centroids (masked, normalised by available weight)
+            obs_pix = np.isfinite(Zpix)
+            wsum_pix = obs_pix @ zone_w_arr
             for z in range(K):
                 area_ha = float(areas[z]) * args.res_m * args.res_m / 1e4
                 site_ids = []
                 if tgt[z] > 0:
                     idx_in = np.nonzero(labels_px == z)[0]
-                    Xz = X_zone[idx_in]
-                    d2 = ((Xz - km.cluster_centers_[z]) ** 2).sum(axis=1)
+                    Xz = Zpix[idx_in]
+                    d2 = ((np.where(obs_pix[idx_in], (Xz - centers[z]) ** 2, 0.0) @ zone_w_arr)
+                          / np.maximum(wsum_pix[idx_in], 1e-9)).astype("float32")
                     for _ in range(int(tgt[z])):
                         base_sel = labels_grid == z
                         cand = base_sel.copy()
                         sc = np.full(grid.shape(), np.inf, dtype="float32")
                         sc[rows_all[idx_in], cols_all[idx_in]] = d2
                         sc = sc + 0.5 * hn
-                        # separation from every already-picked site
                         tree = cKDTree(np.array(picked_xy)) if picked_xy else None
                         sep = float(args.site_separation_m)
                         chosen_rc = None
@@ -2326,8 +2597,8 @@ def select_hybrid(
                                     dist, _ = tree.query(np.c_[xs, ys], k=1)
                                     cur[rr[dist < sep], cc[dist < sep]] = False
                             if cur.any():
-                                s = np.where(cur, sc, np.inf)
-                                r_, c_ = np.unravel_index(int(np.argmin(s)), s.shape)
+                                s_ = np.where(cur, sc, np.inf)
+                                r_, c_ = np.unravel_index(int(np.argmin(s_)), s_.shape)
                                 chosen_rc = (int(r_), int(c_))
                                 break
                             sep = sep / 2.0
@@ -2419,7 +2690,7 @@ def run(args: argparse.Namespace) -> int:
         gdf["field_id"] = [f"F{i + 1}" for i in range(len(gdf))]
     gdf["field_id"] = gdf["field_id"].astype(str)
 
-    grid = make_grid(gdf, res_m=args.res_m, pad_m=max(80.0, 2 * (args.headland_m + args.plot_radius_m)))
+    grid = make_grid(gdf, res_m=args.res_m, pad_m=max(80.0, args.headland_m + args.plot_radius_m + 20.0))
     field_idx, field_names = rasterize_fields(gdf, grid, name_col)
     inside_all = field_idx > 0
     interior_idx = rasterize_eroded(gdf, grid, args.headland_m + args.plot_radius_m)
@@ -2443,7 +2714,9 @@ def run(args: argparse.Namespace) -> int:
             meta.update(json.loads(meta_path.read_text()))
         if args.skip_yield:
             features.pop("yield", None)
+            features.pop("yield_farm", None)
             meta["yield"] = None
+            meta["yield_farm"] = None
     else:
         bbox_wgs = gdf.to_crs(4326).total_bounds.tolist()
         log_fn("Fetching Sentinel-2 NDVI metrics ...")
@@ -2547,6 +2820,13 @@ def run(args: argparse.Namespace) -> int:
             )
             features.update(f_y)
             meta["yield"] = m_y
+            f_yf, m_yf = fetch_yield_farm_feature(
+                args.yield_dir, grid, gdf, field_idx, interior,
+                max_t_ha=args.yield_max_t_ha, fill_m=args.yield_fill_m,
+                min_coverage=args.yield_min_coverage, log_fn=log_fn,
+            )
+            features.update(f_yf)
+            meta["yield_farm"] = m_yf
         elif args.yield_file:
             log_fn("Loading yield layer ...")
             f_y, m_y = fetch_yield(args.yield_file, args.yield_column, grid, cache_dir, log_fn=log_fn)
@@ -2726,6 +3006,11 @@ def run(args: argparse.Namespace) -> int:
             "farm_zones": hybrid_info["farm_zones"],
             "zone_features": hybrid_info.get("zone_features", []),
             "zone_groups": hybrid_info.get("zone_groups", []),
+            "zone_weights": hybrid_info.get("zone_weights", {}),
+            "k_method": hybrid_info.get("k_method"),
+            "k_diagnostics": hybrid_info.get("k_diagnostics", []),
+            "yield_farm_in_zones": hybrid_info.get("yield_farm_in_zones", False),
+            "yield_farm_coverage": hybrid_info.get("yield_farm_coverage"),
             "site_separation_m_cap": args.site_separation_m,
             "zone_rows": zone_rows,
             "strata_res_m": args.strata_res_m,
@@ -2842,7 +3127,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--res-m", type=float, default=10.0)
     s.add_argument("--strata-res-m", type=float, default=40.0, help="block size for clustering support (default 40 m)")
     s.add_argument("--min-area-ha", type=float, default=5.0, help="drop paddocks smaller than this (default 5 ha; feedlots)")
-    s.add_argument("--headland-m", type=float, default=20.0)
+    s.add_argument("--headland-m", type=float, default=36.0, help="production headland width; interior erosion = headland + plot radius (default 36 + 20 = 56 m)")
     s.add_argument("--plot-radius-m", type=float, default=20.0)
     s.add_argument("--site-separation-m", type=float, default=250.0, help="cap on site spacing inside a paddock (m)")
     s.add_argument("--design", choices=["zones", "hybrid", "per_paddock"], default="zones",
