@@ -1882,6 +1882,7 @@ def write_sites(
             "score": round(float(s["score"]), 3),
             "constraints_relaxed": ";".join(s["constraints_relaxed"]),
             "zone_id": int(s.get("zone_id", 0)),
+            "role": str(s.get("role", "")),
         }
         for f, arr in features.items():
             if arr is not None:
@@ -1897,7 +1898,7 @@ def write_sites(
     for c in g.columns:
         if c in ("geometry", "site_id", "farm", "field", "field_id", "lon", "lat", "constraints_relaxed"):
             continue
-        if np.issubdtype(g[c].dtype, np.number):
+        if __import__("pandas").api.types.is_numeric_dtype(g[c]):
             g[c] = g[c].astype(float).round(3)
     g.to_file(out_dir / "sites.geojson", driver="GeoJSON")
     g.drop(columns="geometry").to_csv(out_dir / "sites.csv", index=False)
@@ -2100,7 +2101,7 @@ def make_zone_map(
     ax.tick_params(labelleft=False, labelbottom=False, left=False, bottom=False)
     # right: sites per zone
     ys = np.arange(K)
-    counts = [int(r.get("picked_sites", 0)) for r in zone_rows]
+    counts = [int(r.get("total_sites", r.get("picked_sites", 0))) for r in zone_rows]
     ax2.barh(ys, counts, color=colors, edgecolor="0.3", linewidth=0.3)
     ax2.set_yticks(ys)
     ax2.set_yticklabels([f"Z{i + 1}" for i in range(K)], fontsize=7.5)
@@ -2190,7 +2191,7 @@ def write_report(
                  f"in the site's stratum. `dist_to_boundary_m` is the measured distance from the site point to the paddock boundary.")
     if meta.get("selection", {}).get("design") in ("hybrid", "zones"):
         lines.append("")
-        lines.append("`zone_id` is the farm-wide absolute zone of the site (0 = paddock anchor, if any). `stratum_share_pct` is the "
+        lines.append("`zone_id` is the farm-wide absolute zone of every site (anchors included); `role` is `anchor` (one per paddock) or `zone`. `stratum_share_pct` is the "
                      "share of that paddock's interior in the site's farm-wide zone (100 for an anchor, which represents the whole "
                      "paddock). Dispersion and variance columns in the table above apply only to `--design per_paddock`.")
     if (meta.get("yield") or {}).get("feature_kind") == "relative_yield_index":
@@ -2436,7 +2437,7 @@ def select_hybrid(
             )
             chosen_f = chosen_f[:1]
         for s in chosen_f:
-            s.update({"cluster": 0, "share_pct": 100.0, "anchor": True, "zone_id": 0})
+            s.update({"cluster": 0, "share_pct": 100.0, "anchor": True, "zone_id": 0, "role": "anchor"})
             all_chosen.append(s)
             picked_xy.append((s["x"], s["y"]))
         pad_meta[fid] = {
@@ -2561,6 +2562,10 @@ def select_hybrid(
                     tgt[z] += 1
             labels_grid = np.full(grid.shape(), -1, dtype=np.int16)
             labels_grid[rows_all, cols_all] = labels_px.astype(np.int16)
+            for s_ in all_chosen:
+                if s_.get("anchor"):
+                    zz = int(labels_grid[int(s_["row"]), int(s_["col"])])
+                    s_["zone_id"] = zz + 1 if zz >= 0 else 0
             info.update({"farm_zones": K, "zone_features": zone_feats,
                          "zone_groups": list(zone_groups.keys()) + (["yield_farm"] if has_yf else []),
                          "zone_labels": labels_grid, "k_method": kmethod, "k_diagnostics": k_diag,
@@ -2614,12 +2619,14 @@ def select_hybrid(
                             "share_pct": round(share, 1), "field_index": fid,
                             "field": field_names[fid - 1] if 1 <= fid <= len(field_names) else "outside",
                             "score": float(sc[r_, c_]), "constraints_relaxed": [],
-                            "anchor": False, "zone_id": z + 1,
+                            "anchor": False, "zone_id": z + 1, "role": "zone",
                         })
                         picked_xy.append((x, y))
                         site_ids.append(f"{x:.0f},{y:.0f}")
                 zone_rows.append({"zone": z + 1, "area_ha": round(area_ha, 1),
                                   "target_sites": int(tgt[z]), "picked_sites": len(site_ids)})
+            for zr_ in zone_rows:
+                zr_["total_sites"] = int(sum(1 for s_ in all_chosen if int(s_.get("zone_id", 0)) == int(zr_["zone"])))
 
     # ---- per-paddock bookkeeping and ordering
     by_field: dict[int, list[dict[str, Any]]] = {}
@@ -3130,8 +3137,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--headland-m", type=float, default=36.0, help="production headland width; interior erosion = headland + plot radius (default 36 + 20 = 56 m)")
     s.add_argument("--plot-radius-m", type=float, default=20.0)
     s.add_argument("--site-separation-m", type=float, default=250.0, help="cap on site spacing inside a paddock (m)")
-    s.add_argument("--design", choices=["zones", "hybrid", "per_paddock"], default="zones",
-                   help="zones (default): farm-wide absolute zones, no paddock anchors; hybrid: anchor + zones; per_paddock: legacy k per paddock")
+    s.add_argument("--design", choices=["hybrid", "zones", "per_paddock"], default="hybrid",
+                   help="hybrid (default): 1 anchor per paddock + sites across farm-wide zones; zones: no paddock anchors; per_paddock: legacy k per paddock")
     s.add_argument("--total-sites", type=int, default=90, help="hybrid target total sites across the farm")
     s.add_argument("--farm-zones", type=int, default=None, help="hybrid: number of farm-wide zones (default round(total/3))")
     s.add_argument("--min-per-paddock", type=int, default=1, help="hybrid: anchor sites per paddock")

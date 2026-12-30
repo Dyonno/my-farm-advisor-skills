@@ -4,7 +4,7 @@ description: "Select soil sampling sites: zones and absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.10.0"
+  version: "1.11.0"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -70,7 +70,7 @@ Dependencies: `pip install numpy pandas geopandas shapely rasterio pyproj scikit
 | Barest-earth exclusion | no | `--barest-replace-fields "PaddockA,PaddockB"` replaces DEA barest blue (and drops BSI) in named paddocks with the recent Sentinel-2 bottom-quartile-NDVI blue composite, level-matched to DEA. Use for paddocks whose surface at the 2017-2020 DEA composite was not the current cropped soil (e.g. former tree plantation). Recorded in `provenance.json` -> `barest.replaced_fields`. |
 | Weights | no | `--weights '{"ndvi":0.3,"barest":0.17,"soil":0.21,"yield":0.17,"terrain":0.15}'` overrides group weights (defaults: NDVI 0.30 / barest 0.17 / soil 0.21 / yield 0.17 / terrain 0.15). |
 | Terrain (DEM) | no | Derived automatically from the `Elevation` column (metres) of the harvest shapefiles when `--yield-dir` is given: 10 m cell medians per file, median across files, light Gaussian smoothing; **`elev_abs` is absolute (m) farm-wide** — paddocks without harvest elevation are filled from Copernicus GLO-30, offset-matched (+5.4 m) — plus `slope_pct` (%). Disable with `--no-yield-dem`; disable only the fill with `--no-dem-fill`. Method/validation: [references/harvest-elevation-dem.md](references/harvest-elevation-dem.md). |
-| Design / budget | no | **Default `--design zones`**: `--total-sites` (90) allocated across farm-wide absolute zones in proportion to zone area (min 1 per zone); no paddock anchors. Zone count `--farm-zones` defaults to automatic: inertia elbow over k=2..24 (here K=8); set it to override. `--design hybrid` adds `--min-per-paddock` anchors (1) plus zone sites; legacy `--design per_paddock` uses `--max-sites` (5), `--ha-per-site` (30), `--dispersion-target`, `--n-sites`, `--min-ha-per-site`, `--k-rule silhouette`. `--headland-m` defaults to 36 m (interior erosion 36 + 20 m plot radius = 56 m). |
+| Design / budget | no | **Default `--design hybrid`**: `--total-sites` (90) = `--min-per-paddock` anchors (1 per paddock) + remaining sites across farm-wide zones in proportion to zone area (min 1 per zone). Zone count `--farm-zones` defaults to automatic: inertia elbow over k=2..24 (here K=8); set it to override. `--design zones` drops the anchors; legacy `--design per_paddock` uses `--max-sites` (5), `--ha-per-site` (30), `--dispersion-target`, `--n-sites`, `--min-ha-per-site`, `--k-rule silhouette`. `--headland-m` defaults to 36 m (interior erosion 36 + 20 m plot radius = 56 m). |
 
 ## Outputs
 
@@ -123,10 +123,12 @@ adaptive spacing and at least `headland_m + plot_radius_m` from the fence.
   can score a high silhouette at k=2 while a small noisy paddock needs k=5 to reach a 45%
   variance bar — inverting the count. The dispersion rule compares absolute variability on the
   same scale and the legacy rule is only for continuity (`--k-rule silhouette`).
-- **Farm-wide zone design is the default.** `--design zones` allocates `--total-sites` (90)
-  across K farm-wide absolute zones (40 m block means of NDVI, barest, soil, elevation, slope,
-  **farm-relative yield**), counts proportional to zone area, at least one per zone, no paddock
-  anchors. K defaults to the inertia elbow over k=2..24 (8 here, 52% weighted variance explained;
+- **Hybrid farm-wide zone design is the default.** `--design hybrid` gives 1 anchor per paddock
+  (most representative pixel) and allocates the remaining `--total-sites` (90) across K farm-wide
+  absolute zones (40 m block means of NDVI, barest, soil, elevation, slope, **farm-relative
+  yield**), proportional to zone area, at least one per zone. Every paddock therefore has ≥1 site;
+  anchors are assigned to their zone (`zone_id`, `role=anchor`) and count toward zone totals.
+  `--design zones` drops the anchors (no per-paddock minimum). K defaults to the inertia elbow over k=2..24 (8 here, 52% weighted variance explained;
   table in `selection.k_diagnostics`), not a budget formula. `yield_farm` is the farm crop-season
   standardised yield (retains between-paddock level and within-paddock pattern); blocks without
   yield use the other features with weights re-normalised — masked k-means, no imputation

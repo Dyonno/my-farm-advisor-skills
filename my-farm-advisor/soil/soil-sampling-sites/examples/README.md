@@ -25,12 +25,13 @@ Expected artifacts in the output directory:
 - `report.md`, `provenance.json`
 - `cache/` (NDVI scene arrays, blue band, barest-earth tile index, SLGA clips) — reusable on rerun
 
-The run above (farm-wide zone design, 90-site budget, 36 m headland, absolute layers, harvest DEM
-+ CopDEM fill, NDVI 2022-2026, farm-relative yield in masked k-means) returned **90 sites across
-31 paddocks** (9 paddocks received none) in **8 farm-wide zones** (K chosen by inertia elbow over
-k=2..24; 52% weighted covariate variance explained; zone sizes 30-146 ha; 4-17 sites per zone),
-all inside paddock interiors, ≥61 m from the boundary and ≥250 m apart. Zone features: NDVI
-median/p10/p90/CV, barest blue, clay, sand, SOC, pH, CEC, elevation, slope, yield_farm (yield_farm
-covers 21/40 paddocks and 70% of interior; blocks without it use the other features with weights
-re-normalised). Weights: NDVI 0.30 / barest 0.17 / soil 0.21 / yield_farm 0.17 / terrain 0.15.
-`--design hybrid` adds paddock anchors; `--design per_paddock` is the earlier k-per-paddock design.
+The run above (hybrid farm-wide design, 90-site budget, 36 m headland, absolute layers, harvest
+DEM + CopDEM fill, NDVI 2022-2026, farm-relative yield in masked k-means) returned **90 sites
+across all 40 paddocks**: 40 anchors (one per paddock) + 50 zone sites across **8 farm-wide zones**
+(K by inertia elbow over k=2..24; 52% weighted covariate variance explained). Zone totals including
+anchors are 4-20 sites per zone. Per-paddock counts: 20 paddocks ×1, 6 ×2, 7 ×3, 2 ×4, 1 ×5,
+4 ×6; all sites inside paddocks, ≥59 m from the boundary and ≥250 m apart. Zone features: NDVI
+median/p10/p90/CV, barest blue, clay, sand, SOC, pH, CEC, elevation, slope, yield_farm (covers
+21/40 paddocks, 70% of interior; blocks without it use the other features, weights re-normalised,
+no imputation). Weights: NDVI 0.30 / barest 0.17 / soil 0.21 / yield_farm 0.17 / terrain 0.15.
+`--design zones`, `--design per_paddock` retain the no-anchor and legacy options.
