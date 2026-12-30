@@ -33,6 +33,29 @@ with neither 0.441 / 0.25 / 0.309.
 Known limitation: clay and sand are correlated, so texture carries 2/5 of the soil group weight;
 a PCA or decorrelation would change the effective balance, but has not been adopted.
 
+## Feature redundancy — test before dropping or simplifying a metric
+
+When asked whether a feature earns its place (e.g. "NDVI p10 is probably just a soil-colour
+proxy"), test three things on the interior pixels rather than accepting the intuition:
+
+1. **Correlation with the supposed proxy** (Spearman). NDVI p10 at Burrandong: ρ(barest blue)
+   = -0.24, ρ(BSI) = -0.05, ρ(clay/sand/SOC) ≤ 0.03 — not a soil-colour proxy. It is primarily a
+   low-canopy signal: ρ(elevation) = -0.45, ρ(NDVI median) = 0.64.
+2. **Collinearity with the other metrics in its group.** ρ(p10, ndvi_cv) = -0.86: they are
+   near-duplicates (CV = SD/mean rises automatically when the mean is low). OLS of p10 on all
+   other features gives R² = 0.70 (30% unique variance); on median alone R² = 0.47.
+3. **Drop-test.** Remove the feature from `FEATURE_GROUPS` in a copy of the module (or zero its
+   internal weight), rerun `--reuse-features` into a variant directory, and compare counts and
+   site movement. Dropping p10 at Burrandong kept 90 sites but changed the count in 14 paddocks
+   and left 59% of baseline sites within 100 m (median move 38 m, p90 311 m) — material because
+   its effective weight (0.090) is not trivial even though it duplicates CV.
+
+Decision rule: drop the duplicate member of a correlated pair, not the interpretable metric.
+Prefer the absolute indicator (p10 = persistent low-canopy tail) over the derived ratio (CV) and
+re-weight the group (e.g. median 0.40 / p10 0.35 / p90 0.25); if CV is kept, drop p10 instead.
+p90 is nearly independent of p10 (ρ = 0.06) and stays a distinct peak-biomass signal. Record the
+change and rerun the sensitivity check.
+
 ## Sensitivity check (do this before presenting weights)
 
 Rerun the selection with alternative weights into separate output directories, reusing features:

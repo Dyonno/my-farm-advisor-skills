@@ -1924,9 +1924,13 @@ def write_report(
                      f"{sum(1 for c in counts if c == 1)} paddock(s) needed one site and "
                      f"{sum(1 for c in counts if c >= 3)} needed three or more.")
         lines.append("")
-        if meta.get("selection", {}).get("design") == "hybrid" or meta.get("selection", {}).get("mode") == "hybrid":
-            lines.append("Design: **hybrid farm-wide budget** — one anchor site per paddock (most representative location), "
-                         "plus extra sites allocated across farm-wide absolute zones (see 'How the number of sites per paddock was chosen').")
+        if meta.get("selection", {}).get("design") in ("hybrid", "zones"):
+            if meta.get("selection", {}).get("anchors", 0) == 0:
+                lines.append("Design: **farm-wide zone design** — every site comes from the paddock interiors and is allocated "
+                             "across farm-wide absolute zones (no paddock anchors); see 'How the number of sites per paddock was chosen'.")
+            else:
+                lines.append("Design: **hybrid farm-wide budget** — one anchor site per paddock (most representative location), "
+                             "plus extra sites allocated across farm-wide absolute zones (see 'How the number of sites per paddock was chosen').")
         else:
             lines.append("Each paddock was stratified **independently**: its own within-paddock feature variability drives "
                          "how many sites it receives, capped at `--max-sites` (default 5).")
@@ -1964,9 +1968,9 @@ def write_report(
                  f"with its centre at least {headland_m + plot_radius_m:.0f} m inside the paddock boundary "
                  f"(headland {headland_m:.0f} m + plot radius). `stratum_share_pct` is the share of that paddock's interior "
                  f"in the site's stratum. `dist_to_boundary_m` is the measured distance from the site point to the paddock boundary.")
-    if meta.get("selection", {}).get("design") == "hybrid" or meta.get("selection", {}).get("mode") == "hybrid":
+    if meta.get("selection", {}).get("design") in ("hybrid", "zones"):
         lines.append("")
-        lines.append("`zone_id` is the farm-wide absolute zone of an extra site (0 = paddock anchor). `stratum_share_pct` is the "
+        lines.append("`zone_id` is the farm-wide absolute zone of the site (0 = paddock anchor, if any). `stratum_share_pct` is the "
                      "share of that paddock's interior in the site's farm-wide zone (100 for an anchor, which represents the whole "
                      "paddock). Dispersion and variance columns in the table above apply only to `--design per_paddock`.")
     if (meta.get("yield") or {}).get("feature_kind") == "relative_yield_index":
@@ -1977,17 +1981,27 @@ def write_report(
     lines.append("## How the number of sites per paddock was chosen")
     lines.append("")
     selm = meta.get("selection", {})
-    if selm.get("design") == "hybrid" or selm.get("mode") == "hybrid":
-        lines.append(f"**Hybrid farm-wide budget.** Target {selm.get('total_sites_target')} sites: "
+    if selm.get("design") in ("hybrid", "zones"):
+        if selm.get("anchors", 0) == 0:
+            lines.append(f"**Farm-wide zone design (no anchors).** {selm.get('total_sites_target')} sites allocated across "
+                         f"**{selm.get('farm_zones')} farm-wide absolute zones** in proportion to zone area (largest remainder, "
+                         "minimum one per zone). Zones are k-means clusters of 40 m block means over the whole farm using the "
+                         "complete **absolute** layers (" + ", ".join(selm.get("zone_features", [])) + "); yield is excluded "
+                         "(partial, within-paddock relative). Zones may span paddocks; per-paddock counts are an outcome and "
+                         "may be zero. Within a zone each site is a pixel nearest the zone centroid (plus a local-heterogeneity "
+                         "penalty), keeping at least " + str(_fmt(selm.get("site_separation_m_cap"), 0)) + " m from every other "
+                         "site, relaxing by half if needed. `zone_rows` in provenance.json lists each zone's area and sites.")
+        else:
+            lines.append(f"**Hybrid farm-wide budget.** Target {selm.get('total_sites_target')} sites: "
                      f"{selm.get('anchors')} anchor site(s) — one most-representative location per paddock — plus "
-                     f"{selm.get('extra_sites')} extra sites allocated across **{selm.get('farm_zones')} farm-wide zones** in "
-                     "proportion to zone area (largest remainder). Zones are k-means clusters of 40 m block means over the whole "
-                     "farm using the complete **absolute** layers (" + ", ".join(selm.get("zone_features", [])) + "); "
-                     "yield is excluded from zone definition (partial coverage, within-paddock relative). Within each zone an extra "
-                     "site is the pixel nearest the zone centroid (plus a local-heterogeneity penalty), keeping at least "
-                     f"{_fmt(selm.get('site_separation_m_cap'), 0)} m from every other site, relaxing by half if needed. "
-                     "Per-paddock site counts are an outcome, not a target; `zone_rows` in provenance.json lists each zone's area "
-                     "and sites.")
+                         f"{selm.get('extra_sites')} extra sites allocated across **{selm.get('farm_zones')} farm-wide zones** in "
+                         "proportion to zone area (largest remainder). Zones are k-means clusters of 40 m block means over the whole "
+                         "farm using the complete **absolute** layers (" + ", ".join(selm.get("zone_features", [])) + "); "
+                         "yield is excluded from zone definition (partial coverage, within-paddock relative). Within each zone an extra "
+                         "site is the pixel nearest the zone centroid (plus a local-heterogeneity penalty), keeping at least "
+                         f"{_fmt(selm.get('site_separation_m_cap'), 0)} m from every other site, relaxing by half if needed. "
+                         "Per-paddock site counts are an outcome, not a target; `zone_rows` in provenance.json lists each zone's area "
+                         "and sites.")
     elif selm.get("k_rule", "dispersion") == "dispersion":
         lines.append("For every paddock separately, 40 m block means of the standardised, weighted features were clustered for "
                      "k = 1..`--max-sites` (capped at `floor(interior_ha / --min-ha-per-site)`). Within-stratum dispersion is the "
@@ -2003,7 +2017,7 @@ def write_report(
                      "if none meets the variance target, the smallest k within 0.03 of the best silhouette; otherwise k = 1. "
                      "The full per-paddock table is in `k_selection_by_paddock.csv`.")
     lines.append("")
-    if meta.get("effective_site_separation_m") and not (selm.get("design") == "hybrid" or selm.get("mode") == "hybrid"):
+    if meta.get("effective_site_separation_m") and selm.get("design") not in ("hybrid", "zones"):
         lines.append(f"Site spacing inside a paddock is min(`--site-separation-m` cap, 0.7*sqrt(interior_ha*10000/k)); "
                      f"median across paddocks {float(meta['effective_site_separation_m']):.0f} m.")
         lines.append("")
@@ -2115,8 +2129,10 @@ def select_hybrid(
     from sklearn.cluster import KMeans
 
     z_arrays = design["z_arrays"]
+    design_meta = design
     total = int(getattr(args, "total_sites", 90) or 90)
-    min_per = int(getattr(args, "min_per_paddock", 1) or 1)
+    design_mode = str(getattr(args, "design", "zones"))
+    min_per = 0 if design_mode == "zones" else int(getattr(args, "min_per_paddock", 1) or 1)
     h_med = float(np.median(h[interior])) or 1.0
     hn = h / h_med
     rows_all, cols_all = np.nonzero(interior)
@@ -2133,14 +2149,17 @@ def select_hybrid(
         npx = int(mask_f.sum())
         if npx < max(16, block_px * block_px):
             continue
-        X_f, pd_design = paddock_design(design, features, mask_f)
+        X_f, pd_design = paddock_design(design_meta, features, mask_f)
         sep = float(args.site_separation_m)
-        chosen_f, _ = pick_sites(
-            features, z_arrays, X_f, mask_f, interior_idx, field_names, grid,
-            k=1, separation_m=sep, one_per_field=False, block_px=block_px,
-            heterogeneity=h, log_fn=lambda m: None,
-        )
-        for s in chosen_f[:1]:
+        chosen_f = []
+        if min_per > 0:
+            chosen_f, _ = pick_sites(
+                features, z_arrays, X_f, mask_f, interior_idx, field_names, grid,
+                k=1, separation_m=sep, one_per_field=False, block_px=block_px,
+                heterogeneity=h, log_fn=lambda m: None,
+            )
+            chosen_f = chosen_f[:1]
+        for s in chosen_f:
             s.update({"cluster": 0, "share_pct": 100.0, "anchor": True, "zone_id": 0})
             all_chosen.append(s)
             picked_xy.append((s["x"], s["y"]))
@@ -2282,8 +2301,6 @@ def select_hybrid(
             pad_meta[fid]["n_sites"] = len(items)
     paddock_meta = []
     for fid, m in pad_meta.items():
-        if m["n_sites"] <= 0:
-            continue
         paddock_meta.append({
             "field_index": fid, "field": m["field"], "field_id": m["field_id"],
             "area_ha": m["area_ha"], "interior_ha": m["interior_ha"], "n_sites": m["n_sites"],
@@ -2498,7 +2515,7 @@ def run(args: argparse.Namespace) -> int:
     seps: list[float] = []
     hybrid_info = None
     zone_rows: list[dict[str, Any]] = []
-    if str(getattr(args, "design", "hybrid")) == "hybrid":
+    if str(getattr(args, "design", "zones")) in ("hybrid", "zones"):
         all_chosen, paddock_meta, zone_rows, seps, hybrid_info = select_hybrid(
             args, features, design, grid, gdf, field_names, interior, interior_idx, h, block_px, log_fn=log_fn
         )
@@ -2626,8 +2643,8 @@ def run(args: argparse.Namespace) -> int:
     meta["design"] = {k: v for k, v in design.items() if k != "z_arrays"}
     if hybrid_info is not None:
         meta["selection"] = {
-            "mode": "hybrid",
-            "design": "hybrid",
+            "mode": "zones" if str(getattr(args, "design", "zones")) == "zones" else "hybrid",
+            "design": str(getattr(args, "design", "zones")),
             "total_sites_target": hybrid_info["total_target"],
             "anchors": hybrid_info["anchors"],
             "extra_sites": len(all_chosen) - hybrid_info["anchors"],
@@ -2753,8 +2770,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--headland-m", type=float, default=20.0)
     s.add_argument("--plot-radius-m", type=float, default=20.0)
     s.add_argument("--site-separation-m", type=float, default=250.0, help="cap on site spacing inside a paddock (m)")
-    s.add_argument("--design", choices=["hybrid", "per_paddock"], default="hybrid",
-                   help="hybrid: fixed farm total (1 anchor per paddock + farm-wide absolute zones); per_paddock: legacy k per paddock")
+    s.add_argument("--design", choices=["zones", "hybrid", "per_paddock"], default="zones",
+                   help="zones (default): farm-wide absolute zones, no paddock anchors; hybrid: anchor + zones; per_paddock: legacy k per paddock")
     s.add_argument("--total-sites", type=int, default=90, help="hybrid target total sites across the farm")
     s.add_argument("--farm-zones", type=int, default=None, help="hybrid: number of farm-wide zones (default round(total/3))")
     s.add_argument("--min-per-paddock", type=int, default=1, help="hybrid: anchor sites per paddock")

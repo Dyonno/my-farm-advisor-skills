@@ -2,7 +2,9 @@
 
 The John Deere harvest shapefiles carry an `Elevation` column (metres; all 78 files in the
 Burrandong archive, no nulls/zeros except isolated glitches). `fetch_dem_from_yield()` turns it
-into two 10 m terrain features — no external DEM is fetched.
+into two 10 m terrain features. The only external DEM used is the Copernicus GLO-30 fill for
+paddocks without harvest elevation (see below); nothing is fetched when harvest files cover
+every paddock.
 
 ## Recipe
 

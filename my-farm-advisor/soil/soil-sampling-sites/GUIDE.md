@@ -161,24 +161,25 @@ records sources, coverage, the alignment offset and per-paddock stats.
   paddock's used groups are recorded in `provenance.json` (`selection.paddock_design`,
   including `yield_used` and `terrain_used`).
 
-### 6b. Hybrid farm-wide budget (default design)
+### 6b. Farm-wide zone design (default)
 
-`--design hybrid` (default) replaces the per-paddock k allocation with a fixed farm budget:
+`--design zones` (default) allocates a fixed farm budget across farm-wide zones with no paddock
+anchors (all input pixels and sites are restricted to paddock interiors):
 
-- `--total-sites` (default 90) split into `--min-per-paddock` anchor site(s) (default 1 per
-  paddock — the pixel closest to the paddock's weighted feature centroid) and the remainder as
-  farm-wide extra sites;
+- `--total-sites` (default 90) allocated across `--farm-zones` zones (default round(total/3) = 30),
+  at least one site per zone and the remainder by zone area (here 2-5 sites per zone);
 - farm-wide zones: k-means on 40 m block means over the whole interior, using the **complete
   absolute** feature groups (NDVI, barest-earth, soil, elevation, slope); `yield` is excluded
   because it is partial and within-paddock relative. Number of zones `--farm-zones` (default
   round(total/3), 30 here);
 - extras apportioned by zone area (largest remainder), with at least one per zone when extras
   allow (here 50 extras over 30 zones → 10 ×1, 20 ×2);
-- within a zone an extra is the pixel nearest the zone centroid (± local heterogeneity penalty),
+- within a zone each site is the pixel nearest the zone centroid (± local heterogeneity penalty),
   keeping ≥ `--site-separation-m` from every selected site (halved then ignored if needed);
-- per-paddock site counts are an outcome and may exceed `--max-sites`; `sites.csv` records
-  `zone_id` (0 = anchor). `provenance.json` -> `selection.mode=hybrid`, `zone_rows`.
-  `--design per_paddock` restores the earlier k-per-paddock behaviour.
+- per-paddock site counts are an outcome and may be zero; `sites.csv` records `zone_id` (1..K;
+  0 = anchor when `--design hybrid`). `provenance.json` -> `selection.mode=zones`, `zone_rows`.
+  `--design hybrid` adds `--min-per-paddock` anchors; `--design per_paddock` restores the earlier
+  k-per-paddock behaviour.
 
 ### 7. Per-paddock stratification (count = 1..max_sites, legacy)
 

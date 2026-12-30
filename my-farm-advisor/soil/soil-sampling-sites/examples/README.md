@@ -25,13 +25,13 @@ Expected artifacts in the output directory:
 - `report.md`, `provenance.json`
 - `cache/` (NDVI scene arrays, blue band, barest-earth tile index, SLGA clips) — reusable on rerun
 
-The run above (hybrid farm-wide design, 90-site budget, absolute layers, harvest DEM + CopDEM fill,
-NDVI 2022-2026) returned **90 sites across 40 paddocks** (1-6 per paddock: 16 paddocks ×1, 11 ×2, 5 ×3, 5 ×4, 1 ×5, 2 ×6), all inside their paddock, ≥40 m from the boundary, ≥250 m apart. Design:
-40 anchor sites (one per paddock) + 50 extra sites across 30 farm-wide absolute zones (10 zones
-×1, 20 zones ×2). Terrain is absolute and complete: 21 paddocks from harvest Elevation, 19 filled
-from Copernicus GLO-30 (offset-matched +5.44 m; harvest DEM validated r = 0.9997, 0.48 m SD).
-Weights: NDVI 0.30 / barest 0.17 / soil 0.21 / yield 0.17 / terrain 0.15 (elev_abs 0.65, slope
-0.35), re-normalised per paddock when a group is absent. `--design per_paddock` keeps the earlier
-behaviour (91 sites before terrain, 89 with relative terrain). With the legacy silhouette rule the
-same data gave 132 sites, with the count inverted against paddock size and variability; see
-GUIDE.md for the evidence.
+The run above (farm-wide zone design, 90-site budget, absolute layers, harvest DEM + CopDEM fill,
+NDVI 2022-2026) returned **90 sites across 33 paddocks** (7 small paddocks received none;
+per-paddock counts: 10 paddocks ×1, 9 ×2, 7 ×3, 1 ×4, 2 ×5, 2 ×6, 1 ×7, 1 ×8), all inside
+paddock interiors, ≥51 m from the boundary and ≥252 m apart. The 30 farm-wide absolute zones each
+hold 2-5 sites (2:11 zones, 3:10, 4:7, 5:2); zones are k-means of 40 m block means on NDVI,
+barest, soil, absolute elevation and slope (yield excluded), and explain ~71% of weighted
+covariate variance. Terrain is complete: 21 paddocks from harvest Elevation, 19 CopDEM fill
+(offset +5.44 m; r = 0.9997, 0.48 m SD). Weights: NDVI 0.30 / barest 0.17 / soil 0.21 / yield
+0.17 / terrain 0.15. `--design hybrid` keeps a paddock anchor, `--design per_paddock` the earlier
+k-per-paddock design (91 sites with absolute terrain).

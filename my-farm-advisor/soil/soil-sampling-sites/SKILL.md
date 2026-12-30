@@ -4,7 +4,7 @@ description: "Select soil sampling sites: hybrid budget, absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.8.0"
+  version: "1.9.0"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -67,7 +67,7 @@ Dependencies: `pip install numpy pandas geopandas shapely rasterio pyproj scikit
 | Barest-earth exclusion | no | `--barest-replace-fields "PaddockA,PaddockB"` replaces DEA barest blue (and drops BSI) in named paddocks with the recent Sentinel-2 bottom-quartile-NDVI blue composite, level-matched to DEA. Use for paddocks whose surface at the 2017-2020 DEA composite was not the current cropped soil (e.g. former tree plantation). Recorded in `provenance.json` -> `barest.replaced_fields`. |
 | Weights | no | `--weights '{"ndvi":0.3,"barest":0.17,"soil":0.21,"yield":0.17,"terrain":0.15}'` overrides group weights (defaults: NDVI 0.30 / barest 0.17 / soil 0.21 / yield 0.17 / terrain 0.15). |
 | Terrain (DEM) | no | Derived automatically from the `Elevation` column (metres) of the harvest shapefiles when `--yield-dir` is given: 10 m cell medians per file, median across files, light Gaussian smoothing; **`elev_abs` is absolute (m) farm-wide** — paddocks without harvest elevation are filled from Copernicus GLO-30, offset-matched (+5.4 m) — plus `slope_pct` (%). Disable with `--no-yield-dem`; disable only the fill with `--no-dem-fill`. Method/validation: [references/harvest-elevation-dem.md](references/harvest-elevation-dem.md). |
-| Design / budget | no | **Default `--design hybrid`**: fixed `--total-sites` (default 90) = `--min-per-paddock` anchor(s) (default 1 per paddock) + extra sites allocated across `--farm-zones` (default round(total/3)) farm-wide absolute zones in proportion to zone area, at least one extra per zone when extras allow. Legacy `--design per_paddock` uses `--max-sites` (5), `--ha-per-site` (30 ha floor), `--dispersion-target`, `--n-sites N`, `--min-ha-per-site`, `--k-rule silhouette`. |
+| Design / budget | no | **Default `--design zones`**: `--total-sites` (default 90) allocated across `--farm-zones` (default round(total/3) = 30) farm-wide absolute zones in proportion to zone area (min 1 per zone); no paddock anchors. `--design hybrid` adds `--min-per-paddock` anchors (default 1) plus zone sites. Legacy `--design per_paddock` uses `--max-sites` (5), `--ha-per-site` (30 ha floor), `--dispersion-target`, `--n-sites N`, `--min-ha-per-site`, `--k-rule silhouette`. |
 
 ## Outputs
 
@@ -117,14 +117,16 @@ adaptive spacing and at least `headland_m + plot_radius_m` from the fence.
   can score a high silhouette at k=2 while a small noisy paddock needs k=5 to reach a 45%
   variance bar — inverting the count. The dispersion rule compares absolute variability on the
   same scale and the legacy rule is only for continuity (`--k-rule silhouette`).
-- **Hybrid farm-wide budget is the default.** `--total-sites` (90) = 1 anchor site per paddock
-  (most representative pixel) + extras allocated across K farm-wide absolute zones (k-means of
-  40 m block means on the complete absolute groups — NDVI, barest, soil, elevation, slope; yield
-  excluded because it is partial and within-paddock relative). Extras are apportioned by zone
-  area with at least one per zone when extras allow; each extra is the pixel nearest its zone
-  centroid (+ heterogeneity penalty) and keeps ≥`--site-separation-m` from every site. Per-paddock
-  counts are an outcome. `provenance.json` -> `selection.zone_rows`; `sites.csv` -> `zone_id`
-  (0 = anchor). Set `--design per_paddock` for the earlier k-per-paddock design.
+- **Farm-wide zone design is the default.** `--design zones` allocates `--total-sites` (90)
+  across K farm-wide absolute zones (k-means of 40 m block means on the complete absolute groups —
+  NDVI, barest, soil, elevation, slope; yield excluded because it is partial and within-paddock
+  relative), with counts proportional to zone area and at least one per zone. No paddock anchors:
+  per-paddock counts are an outcome and can be zero (7 small paddocks here). Every site is inside
+  a paddock interior; zones may span paddocks. Each site is the pixel nearest its zone centroid
+  (+ heterogeneity penalty) keeping ≥`--site-separation-m` from every other site. Zones explain
+  ~71% of weighted covariate variance at K=30 here. `provenance.json` -> `selection.zone_rows`;
+  `sites.csv` -> `zone_id` (1..K). `--design hybrid` keeps the 1-anchor-per-paddock variant;
+  `--design per_paddock` the earlier k-per-paddock design.
 - **Absolute, not per-paddock relative, is the default for covariates.** Between-paddock
   variation usually exceeds within-paddock variation (Burrandong p5-p95 medians: pH 0.33 vs
   0.10, SOC 1.04 vs 0.51, elevation 60 vs 25 m). Per-paddock centring hides the larger contrast
@@ -159,6 +161,12 @@ adaptive spacing and at least `headland_m + plot_radius_m` from the fence.
   percentiles are near worst/best-year order statistics and CV = SD/mean is unstable on a
   mean-zero relative index. Keep the mean relative index; if stability is wanted use
   across-season SD (or p10) only where >=3 seasons exist. Detail in the Deere reference.
+- **Test feature redundancy before dropping a metric.** NDVI p10 correlates with NDVI CV
+  (Spearman -0.86), not soil colour (barest blue -0.24, BSI -0.05, clay/sand/SOC ~0), so do not
+  drop p10 as a soil-colour proxy. Remove the duplicate member of the pair instead: keep p10 and
+  drop or down-weight CV, or keep CV and drop p10. Always run a drop-test (counts changed, share
+  of baseline sites within 100 m) before removing a weighted feature. Protocol and Burrandong
+  numbers: [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md).
 - **Weights are priors, not fitted.** With the full stack the group order is NDVI 0.30 > soil
   0.21 > barest 0.17 = yield 0.17 > terrain 0.15, but at feature level the single `yield` column
   (0.170) outweighs any single NDVI metric (0.090) only because the NDVI group weight is split
