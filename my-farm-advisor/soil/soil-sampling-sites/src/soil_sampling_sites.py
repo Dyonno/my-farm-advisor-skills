@@ -1899,6 +1899,75 @@ def make_map(
     return path
 
 
+def make_zone_map(
+    chosen: list[dict[str, Any]],
+    gdf_fields: gpd.GeoDataFrame,
+    grid: Grid,
+    zone_labels: np.ndarray,
+    zone_rows: list[dict[str, Any]],
+    out_dir: Path,
+    farm: str = "",
+    plot_radius_m: float = 20.0,
+) -> Path:
+    """Map farm-wide zones (categorical) with selected sites and sites-per-zone bars."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    K = int(len(zone_rows))
+    cmap = plt.get_cmap("tab20", max(K, 1))
+    colors = [cmap(i % max(K, 1)) for i in range(K)]
+    fig = plt.figure(figsize=(16.0, 8.2), constrained_layout=True)
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.45, 1.0])
+    ax = fig.add_subplot(gs[0, 0])
+    ax2 = fig.add_subplot(gs[0, 1])
+    zarr = np.where(zone_labels >= 0, zone_labels, np.nan).astype("float32")
+    ext = (grid.bounds[0], grid.bounds[2], grid.bounds[1], grid.bounds[3])
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+
+    cmap_list = ListedColormap(colors)
+    norm = BoundaryNorm(np.arange(-0.5, K + 0.5, 1.0), K)
+    ax.imshow(zarr, origin="upper", extent=ext, cmap=cmap_list, norm=norm, interpolation="nearest")
+    gdf_fields.to_crs(GRID_CRS).boundary.plot(ax=ax, color="0.25", linewidth=0.55)
+    ordered = sorted(chosen, key=lambda d: int(d.get("zone_id", 0)))
+    for s in ordered:
+        ax.plot(s["x"], s["y"], marker="o", ms=5.5, mfc="white", mec="black", mew=1.1, zorder=5)
+        ax.add_patch(plt.Circle((s["x"], s["y"]), plot_radius_m, color="black", fill=False, lw=0.45, zorder=4))
+    # zone ids at the median pixel of each zone
+    for z in range(K):
+        rr, cc = np.nonzero(zone_labels == z)
+        if rr.size == 0:
+            continue
+        # median of pixel centres
+        x = grid.transform.c + (np.median(cc) + 0.5) * grid.res
+        y = grid.transform.f - (np.median(rr) + 0.5) * grid.res
+        ax.text(x, y, f"Z{z + 1}", ha="center", va="center", fontsize=9, weight="bold",
+                bbox=dict(boxstyle="round,pad=0.18", fc="white", ec="0.3", lw=0.5, alpha=0.85), zorder=6)
+    ax.set_title(f"{farm} — {K} farm-wide zones and {len(chosen)} sites", fontsize=13)
+    ax.set_xlim(ext[0], ext[1]); ax.set_ylim(ext[2], ext[3])
+    ax.tick_params(labelleft=False, labelbottom=False, left=False, bottom=False)
+    # right: sites per zone
+    ys = np.arange(K)
+    counts = [int(r.get("picked_sites", 0)) for r in zone_rows]
+    ax2.barh(ys, counts, color=colors, edgecolor="0.3", linewidth=0.3)
+    ax2.set_yticks(ys)
+    ax2.set_yticklabels([f"Z{i + 1}" for i in range(K)], fontsize=7.5)
+    ax2.invert_yaxis()
+    ax2.set_xlabel("sites")
+    ax2.set_title("Sites per zone", fontsize=11)
+    ax2.set_xlim(0, max(counts + [1]) + 1)
+    for i, c in enumerate(counts):
+        ax2.text(c + 0.08, i, str(c), va="center", fontsize=7.5)
+    for sp in ("top", "right"):
+        ax2.spines[sp].set_visible(False)
+    fig.suptitle("Farm-wide absolute zones and selected soil sampling sites", fontsize=14)
+    path = out_dir / "map_zones.png"
+    fig.savefig(path, dpi=140)
+    plt.close(fig)
+    return path
+
+
 def write_report(
     out_dir: Path,
     sites: gpd.GeoDataFrame,
@@ -2229,7 +2298,7 @@ def select_hybrid(
             labels_grid = np.full(grid.shape(), -1, dtype=np.int16)
             labels_grid[rows_all, cols_all] = labels_px.astype(np.int16)
             info.update({"farm_zones": K, "zone_features": [f for v in zone_groups.values() for f in v],
-                         "zone_groups": list(zone_groups.keys())})
+                         "zone_groups": list(zone_groups.keys()), "zone_labels": labels_grid})
             for z in range(K):
                 area_ha = float(areas[z]) * args.res_m * args.res_m / 1e4
                 site_ids = []
@@ -2639,6 +2708,11 @@ def run(args: argparse.Namespace) -> int:
     y_title = "Relative yield index (multi-year z)" if yl_meta.get("feature_kind") == "relative_yield_index" else "Yield (t/ha)"
     png = make_map(features, all_chosen, gdf, grid, out_dir, args.plot_radius_m, paddock_meta,
                    coverage=coverage, farm=farm, has_yield=meta.get("yield") is not None, yield_title=y_title)
+    zone_png = None
+    if hybrid_info is not None and hybrid_info.get("zone_labels") is not None:
+        zl = hybrid_info["zone_labels"]
+        write_geotiff(out_dir / "features" / "zones.tif", zl.astype("float32"), grid)
+        zone_png = make_zone_map(all_chosen, gdf, grid, zl, zone_rows, out_dir, farm=farm, plot_radius_m=args.plot_radius_m)
 
     meta["design"] = {k: v for k, v in design.items() if k != "z_arrays"}
     if hybrid_info is not None:
@@ -2683,6 +2757,7 @@ def run(args: argparse.Namespace) -> int:
     meta["sites"] = sites.drop(columns="geometry").to_dict(orient="records")
     meta["outputs"] = {
         "sites_geojson": "sites.geojson", "plots_geojson": "site_plots.geojson", "map_png": png.name,
+        "zone_map_png": zone_png.name if zone_png is not None else None, "zones_tif": "features/zones.tif" if zone_png is not None else None,
         "report": "report.md", "paddock_summary": "paddock_summary.csv",
         "k_selection_by_paddock": "k_selection_by_paddock.csv", "features_npz": "features.npz",
     }

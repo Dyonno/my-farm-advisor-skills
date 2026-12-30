@@ -78,6 +78,8 @@ Dependencies: `pip install numpy pandas geopandas shapely rasterio pyproj scikit
 | `paddock_summary.csv` | One row per paddock: area, interior area, **n_sites**, closest site to boundary; legacy per-paddock runs also fill dispersion before/after, `k_dispersion`, `k_area`, variance explained, silhouette. |
 | `k_selection_by_paddock.csv` | Full k diagnostics per paddock (legacy `--design per_paddock` runs; absent in hybrid). |
 | `map_sites.png` | Feature maps + "sites per paddock" choropleth with the sites. |
+| `map_zones.png` | Farm-wide zones (Z1..ZK) with every site + sites-per-zone bar chart (zones/hybrid designs). |
+| `features/zones.tif` | 10 m zone-id raster for the farm-wide zones (same designs). |
 | `features/*.tif` | 10 m feature grids (NDVI metrics, barest blue, BSI, soil, yield — relative yield index when `--yield-dir`; `elev_abs`, `slope_pct` when harvest Elevation is present). |
 | `report.md` | Per-paddock table, sites table, data sources, caveats, sampling protocol. |
 | `provenance.json` | Sources, scene ids, soil URLs/DOIs, parameters, weights, k rows. |
