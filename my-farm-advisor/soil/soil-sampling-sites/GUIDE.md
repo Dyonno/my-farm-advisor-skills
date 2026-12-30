@@ -167,11 +167,11 @@ records sources, coverage, the alignment offset and per-paddock stats.
 farm budget across farm-wide zones (all input pixels and sites are restricted to paddock
 interiors; interior erosion is `--headland-m` default 36 m + 20 m plot radius = 56 m):
 
-- `--total-sites` (default 90) = `--min-per-paddock` anchors (1 per paddock) plus the remainder
+- `--total-sites` (default 90) = `--min-per-paddock` anchors (1 per paddock, placed in the paddock's dominant zone nearest that zone's centroid) plus the remainder
   allocated across K zones, at least one zone site per zone and the remainder by zone area;
   anchors get their zone id and count toward zone totals (4-20 sites per zone here). K is chosen by an inertia elbow (max distance to chord, Kneedle-style)
   over masked k-means fits k=2..24 unless `--farm-zones` is set (here K=8, 52% weighted variance
-  explained; 4-17 sites per zone). Diagnostics are stored in `selection.k_diagnostics`; this
+  explained; 5-21 sites per zone including anchors). Diagnostics are stored in `selection.k_diagnostics`; this
   replaces the old round(total/3) rule;
 - farm-wide zones: **masked k-means** on 40 m block means over the whole interior using NDVI,
   barest-earth, soil, elevation, slope and **`yield_farm`** (farm crop-season standardised yield,
