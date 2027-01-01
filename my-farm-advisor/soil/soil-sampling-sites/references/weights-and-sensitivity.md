@@ -63,18 +63,42 @@ Rerun the selection with alternative weights into separate output directories, r
 ```bash
 mkdir -p out_var/out_equal && cp out/features.npz out/features_meta.json out_var/out_equal/
 python src/soil_sampling_sites.py select --boundaries boundaries.gpkg --out out_var/out_equal \
-  --country AU --min-area-ha 5 --reuse-features \
-  --weights '{"ndvi":0.25,"barest":0.25,"soil":0.25,"yield":0.25,"terrain":0.25}'
+  --country AU --min-area-ha 5 --reuse-features --farm-zones 8 \
+  --weights '{"ndvi":0.20,"barest":0.20,"soil":0.20,"yield":0.20,"terrain":0.20}'
 ```
 
 Pass every group you intend to change: `--weights` merges into the defaults, so an omitted group
-keeps its default weight (a four-group "equal" test leaves terrain at 0.15). Run at least
-(a) equal group weights and (b) one shifted weighting. Compare against baseline: total sites,
-paddocks whose `n_sites` changed, per-paddock nearest-site movement, share of baseline sites with
-a variant site within 100 m. On Greater Burrandong the earlier yield-only stack gave 90 vs 91
-sites, one count change (Gravel Pit 4->3), median move 0 m, 87% / 81% of baseline sites within
-100 m — allocation was robust to plausible reweighting. Re-run the check on the current stack
-rather than quoting those numbers, and report the range instead of defending one weighting.
+keeps its default weight (a four-group "equal" test leaves terrain at 0.15). **Hold K fixed
+with `--farm-zones`** when comparing weights: the inertia elbow is computed on the weighted
+distance, so weights can move the knee. On Greater Burrandong the default/equal/NDVI/soil/terrain
+runs all picked K=8 but yield-heavy (yield 0.40) auto-picked K=9; comparing that with an 8-zone
+baseline would confound K with weights, so rerun yield-heavy with `--farm-zones 8`.
+
+Compare against baseline: K, `selection.k_diagnostics`, total sites, paddocks whose `n_sites`
+changed, nearest-site movement, **share of variant sites whose nearest baseline site is within
+100 m** (nearest-neighbour, not one-to-one), and **Adjusted Rand Index (ARI)** between the two
+zone rasters sampled over interior pixels (1 = identical partition up to label renaming, 0 =
+chance; 20k pixels is stable). ARI measures zone-map agreement, not site agreement, and falls
+naturally when K changes.
+
+On Greater Burrandong at K=8 (day-to-day, 36 m headland, 13 features):
+
+| variant | yield η² | mean layer VE | min layer VE | ARI | sites ≤100 m |
+|---|---:|---:|---:|---:|---:|
+| baseline (.30/.17/.21/.17/.15) | 0.254 | 0.376 | 0.156 | 1.00 | 100% |
+| equal (.20 each) | 0.270 | 0.364 | 0.149 | 0.74 | 83% |
+| NDVI-heavy | 0.197 | 0.377 | 0.145 | 0.71 | 76% |
+| soil-heavy | 0.223 | 0.399 | 0.134 | 0.47 | 63% |
+| terrain-heavy | 0.280 | 0.357 | 0.080 | 0.43 | 58% |
+| yield-heavy (yield 0.40, K=8) | 0.400 | 0.327 | 0.109 | 0.50 | 67% |
+
+`yield η²` is the between-zone share of the within-paddock `yield` index (not `yield_farm`,
+which is a zone feature and therefore circular); `mean/min layer VE` are pixel variance explained
+across the non-yield layers. No weighting is objectively "better": equal is nearly the baseline;
+yield-heavy raises yield separation but lowers layer VE. Decide the criterion (inventory balance
+vs yield-focused management) before tuning; without an external soil-test target, optimisation
+mostly overfits the covariates. Re-run the check on the current stack rather than quoting these
+numbers, and report the range instead of defending one weighting.
 
 If the user wants weights to be evidence-based rather than assumed, the options are: fit them
 against soil-test/lab results once available, run a structured elicitation with the agronomist,

@@ -2303,11 +2303,17 @@ def write_report(
         lines.append(f"- Barest earth was replaced by the recent Sentinel-2 bare-soil blue composite (level-matched to DEA) in "
                      + ", ".join(be_rep.get("fields", [])) + "; BSI was dropped there. These paddocks were under tree plantation "
                      "when the DEA composite was built, so its surface reflectance no longer represents the current cropped soil.")
+    be_mask = (meta.get("barest") or {}).get("masked_fields")
+    if be_mask:
+        lines.append("- Barest layers (barest_blue and bare_bsi) are set missing in "
+                     + ", ".join(be_mask.get("fields", [])) + " because even the recent Sentinel-2 blue composite still showed "
+                     "plantation canopy. Masked k-means and per-paddock design re-normalise over the remaining features.")
     ylm = meta.get("yield")
     if ylm and ylm.get("feature_kind") == "relative_yield_index":
         lines.append(f"- Yield covers {ylm.get('paddocks_with_yield')} of {ylm.get('paddocks_in_boundaries')} paddocks; "
-                     "paddocks without yield were stratified on NDVI + barest-earth + soil only. The yield feature is a "
-                     "relative within-paddock index, so it does not carry crop-level t/ha differences between paddocks.")
+                     "paddocks without yield use the remaining features (masked k-means / re-normalised weights). The `yield` "
+                     "feature is a relative within-paddock index, so it does not carry crop-level t/ha differences between paddocks; "
+                     "`yield_farm` (farm-relative) is used for farm-wide zones where available.")
         lines.append("- Yield zero points and >15 t/ha spikes are removed; multi-crop paddock-years are normalised per crop; "
                      "single-season paddocks rely on one harvest.")
     elif ylm:
@@ -2320,8 +2326,8 @@ def write_report(
                      "validated against Copernicus GLO-30 at r = 0.9997 (mean offset +5.4 m). It resolves paddock-scale relief, "
                      "not centimetre-scale depressions; slope is a 10 m gradient of a 10 m-smoothed surface. Paddocks without "
                      "harvest Elevation are filled from Copernicus GLO-30 (offset-matched) so the layer is farm-wide.")
-    lines.append("- Design scope: one site per stratum gives coverage of covariate variation; it is not a replicated "
-                 "management-zone estimate and no interpolated soil map is implied.")
+    lines.append("- Design scope: farm-wide covariate strata and/or per-paddock strata are defined from model/remote covariates; "
+                 "they support stratum-mean sampling where replicated but are not measured soil units, and no interpolated soil map is implied.")
     lines.append("- Paddocks under `--min-area-ha` (default 5 ha; e.g. feedlots/holding paddocks) were not assigned sites.")
     lines.append("")
     lines.append("## Sampling protocol suggestion")

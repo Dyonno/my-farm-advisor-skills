@@ -187,6 +187,17 @@ interiors; interior erosion is `--headland-m` default 36 m only (plot radius 20 
   `target_sites`, `picked_sites` (zone extras) and `total_sites`. `--design zones` drops the
   anchors; `--design per_paddock` restores the earlier k-per-paddock behaviour.
 
+### 6b-2. Validating SLGA layers against existing soil tests
+
+Before trusting the soil strata, check any farm soil-test results against the SLGA rasters at the same
+points (`soil_tests_vs_slga.csv`, `out/slga_vs_soil_tests.png` in the Burrandong run). Burrandong
+2023 had 15 sites with only TOC; Development 2025 had 5 sites with pH/OC/Col P; one duplicate
+coordinate (Burrandong Site 16 = Development OC) left 20 unique locations. Results: SLGA SOC vs
+measured topsoil TOC r=0.62 (Burrandong), bias +0.81% measured above SLGA (depth 0-10 vs SLGA 0-30
+and method differences); SLGA pH vs CaCl2 n=5, bias -0.27, r~0; no numeric measured clay/sand/CEC
+or SLGA P, so those cannot be validated. Most points are headlands, so this is weak evidence:
+treat SLGA pH with caution, SOC as useful but biased, and do not reweight soil layers on it.
+
 ### 6c. Trying different weightings (sensitivity sweeps)
 
 Group weights are **priors, not fitted**. To explore them cheaply, reuse the cached feature stack

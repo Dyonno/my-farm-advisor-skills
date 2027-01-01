@@ -4,7 +4,7 @@ description: "Select soil sampling sites: zones and absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.12.2"
+  version: "1.12.3"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -28,6 +28,10 @@ from your layers and returns sites with rationale and provenance.
   paragraph and §6 first weight bullet still quote the legacy per-paddock defaults; this SKILL
   and [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md) are current.
 - Read [AGENTS.md](AGENTS.md) for local edit rules.
+- When the user supplies existing soil-test CSVs or asks whether SLGA matches measured soil,
+  follow [references/soil-test-validation.md](references/soil-test-validation.md): inspect
+  populated analytes, dedupe by coordinates, test interior/zone/spacing before snapping sites,
+  and report the SLGA bias/MAE with depth-method caveats rather than reweighting from tiny n.
 - Before reviewing whether the sites can support **zone means or a soil map**, load the
   `precision-agriculture` skill (Bryce, *PA in Practice III*, GRDC 2024) and follow
   [references/design-review-gate.md](references/design-review-gate.md).
@@ -160,8 +164,14 @@ adaptive spacing and at least `headland_m` from the fence.
   interior) are clustered by masked k-means: distance uses observed features with weights
   re-normalised, centroids update from observed entries; never zero-fill. Check yield adds
   signal beyond NDVI (Spearman ~0.27 with NDVI median, 0.31 with p90) and report coverage.
+- **Masked features must stay missing in the zone matrix.** `assemble_design` fills NaN→0 in
+  `z_arrays`; for any zone feature masked by an option (`--barest-mask-fields`, e.g. barest in
+  tree-plantation paddocks), rebuild `Zpix` with NaN where the raw feature is non-finite before
+  block aggregation. Otherwise those pixels vote 0 (farm median) and count as observed; masked
+  k-means must see them as missing and re-normalise that block's weights. Check the paddock's
+  `groups_used` excludes the masked group and its sites carry NaN for those features.
 - **Zone means are planned, not yet measured.** With the hybrid default there are 8 farm-wide
-  zones and 5–21 sites per zone including the 40 anchors; all 40 paddocks have ≥1 site. Zones
+  zones and 5–17 sites per zone including the 40 anchors; all 40 paddocks have ≥1 site. Zones
   are feature-space strata (not guaranteed contiguous) and sites are centroid-near, not random
   replicates. For formal zone means: choose K and n with n≥3 (preferably 5), replace the
   centroid-near placement with seeded random/maximin spread within zones, write the depth/lab
@@ -221,6 +231,11 @@ adaptive spacing and at least `headland_m` from the fence.
   terrain (or yield) from `selection.zone_features` while still producing 90 sites. After any
   change to headland/plot-erosion geometry, rerun without `--reuse-features` and check the zone
   feature list.
+- **Keep the grid extent fixed when changing the headland.** `make_grid` padding must not grow
+  with `--headland-m` (cap it, e.g. `max(80, headland + plot_radius + 20)`); otherwise the grid
+  shape changes and cached NDVI scene arrays/rasters fail with broadcast errors on
+  `--reuse-features`. A grid-shape change is a full cache rebuild; a mask-only change still
+  needs a full rerun (previous bullet).
 - **Area cap.** k is capped at `floor(interior_ha / --min-ha-per-site)` so a 2 ha interior
   cannot get 5 sites.
 - **Spacing** inside a paddock is `min(--site-separation-m, 0.7·sqrt(interior_ha·10000/k))`,
@@ -293,3 +308,7 @@ usually a self-contained **HTML info page with images** (`index.html` + `images/
   cell for rasterisation), minimum spacing ≥ `--site-separation-m`, and `sites.csv` must show a
   per-paddock count consistent with `paddock_summary.csv`.
 - `./scripts/validate.sh` from the repo root covers skill metadata/links and repo hygiene.
+- With `--barest-mask-fields`: `provenance.json` -> `barest.masked_fields` lists the paddocks;
+  `barest_blue` and `bare_bsi` are NaN over their interiors in `features/*.tif`; their
+  `paddock_design` `groups_used` omits `barest`; and sites in those paddocks report NaN barest
+  values (e.g. Lost Trees uses NDVI/soil/terrain only).
