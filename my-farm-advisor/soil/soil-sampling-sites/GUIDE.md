@@ -165,7 +165,7 @@ records sources, coverage, the alignment offset and per-paddock stats.
 
 `--design hybrid` (default) gives every paddock one anchor site and allocates the rest of a fixed
 farm budget across farm-wide zones (all input pixels and sites are restricted to paddock
-interiors; interior erosion is `--headland-m` default 36 m + 20 m plot radius = 56 m):
+interiors; interior erosion is `--headland-m` default 36 m only (plot radius 20 m is not added)):
 
 - `--total-sites` (default 90) = `--min-per-paddock` anchors (1 per paddock, placed in the paddock's dominant zone nearest that zone's centroid) plus the remainder
   allocated across K zones, at least one zone site per zone and the remainder by zone area;
@@ -179,13 +179,39 @@ interiors; interior erosion is `--headland-m` default 36 m + 20 m plot radius = 
   other features with weights re-normalised (no imputation; yield covers 21/40 paddocks, 70% of
   interior). K chosen by inertia elbow over k=2..24 (`--farm-zones` overrides);
 - extras apportioned by zone area (largest remainder), with at least one per zone when extras
-  allow (here 50 extras over 30 zones → 10 ×1, 20 ×2);
+  allow (here 50 extras over 8 zones → 3–9 extras per zone, plus 40 anchors);
 - within a zone each site is the pixel nearest the zone centroid (± local heterogeneity penalty),
   keeping ≥ `--site-separation-m` from every selected site (halved then ignored if needed);
 - per-paddock site counts are at least 1 (anchors) and otherwise an outcome; `sites.csv` records
   `zone_id` (1..K) and `role` (anchor/zone). `provenance.json` -> `selection.zone_rows` with
   `target_sites`, `picked_sites` (zone extras) and `total_sites`. `--design zones` drops the
   anchors; `--design per_paddock` restores the earlier k-per-paddock behaviour.
+
+### 6c. Trying different weightings (sensitivity sweeps)
+
+Group weights are **priors, not fitted**. To explore them cheaply, reuse the cached feature stack
+and write each variant to its own folder (one run ≈ 40–70 s; a full rebuild is only needed if the
+feature definitions change):
+
+```bash
+cp out/features.npz out/features_meta.json var_w_equal/
+python src/soil_sampling_sites.py select --boundaries boundaries.gpkg --out var_w_equal \
+  --country AU --farm "Greater Burrandong" --min-area-ha 5 \
+  --start 2022-05-01 --end 2026-10-31 --reuse-features \
+  --weights '{"ndvi":0.2,"barest":0.2,"soil":0.2,"yield":0.2,"terrain":0.2}'
+```
+
+`--weights` takes **group** weights (keys ndvi, barest, soil, yield, terrain; yield also sets
+`yield_farm` in zones). Internal feature weights are fixed in `FEATURE_GROUPS`. Hold K fixed with
+`--farm-zones 8` when comparing weights, otherwise the inertia elbow may change K and confound the
+comparison. Compare variants on: K and `selection.k_diagnostics`, per-layer variance explained,
+separation of an independent outcome (here the within-paddock `yield` index), zone-label ARI and
+% of sites within 100 m of the baseline, and min/max sites per zone. There is no single "better":
+in the Burrandong sweep, equal weights were almost identical to the default (K=8, ARI 0.74, 83% of
+sites within 100 m); yield-heavy (0.40) raised yield separation (η² 0.40 vs 0.25) but lowered
+soil/NDVI/terrain variance explained; terrain-heavy lowered layer separation. Pick weights for the
+intended use and validate with a pilot; do not tune to maximise yield separation if yield is also
+a zone feature (circular).
 
 ### 7. Per-paddock stratification (count = 1..max_sites, legacy)
 
