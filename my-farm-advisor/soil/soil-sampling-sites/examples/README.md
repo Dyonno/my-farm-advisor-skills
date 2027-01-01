@@ -26,13 +26,14 @@ Expected artifacts in the output directory:
 - `cache/` (NDVI scene arrays, blue band, barest-earth tile index, SLGA clips) — reusable on rerun
 
 The run above (hybrid farm-wide design, 90-site budget, 36 m headland-only interior, absolute
-layers, harvest DEM + CopDEM fill, NDVI 2022-2026, farm-relative yield in masked k-means)
-returned **90 sites across all 40 paddocks**: 40 anchors (one per paddock, placed in the paddock's
-dominant farm-wide zone nearest that zone's centroid) + 50 zone sites across **8 farm-wide zones**
-(K by inertia elbow over k=2..24; 52% weighted covariate variance explained; 5-21 sites per zone
-including anchors). Per-paddock counts: 21 paddocks ×1, 7 ×2, 5 ×3, 3 ×5, 3 ×6, 1 ×7; all sites
-inside paddocks, ≥43.8 m from the boundary, ≥253 m apart. Zone features: NDVI median/p10/p90/CV,
-barest blue, clay, sand, SOC, pH, CEC, elevation, slope, yield_farm (covers 21/40 paddocks,
-71.7% of interior; blocks without it use the other features, weights re-normalised, no
-imputation). Weights: NDVI 0.30 / barest 0.17 / soil 0.21 / yield_farm 0.17 / terrain 0.15.
-`--design zones`, `--design per_paddock` retain the no-anchor and legacy options.
+layers, harvest DEM + CopDEM fill, NDVI 2022-2026, farm-relative yield in masked k-means; barest
+replaced by recent S2 blue in Middle Trees/Development and set missing in Lost Trees) returned
+**90 sites across all 40 paddocks**: 40 anchors (one per paddock, in its dominant farm-wide zone
+nearest that zone's centroid) + 50 zone sites across **8 farm-wide zones** (K by inertia elbow
+over k=2..24; 52% weighted covariate variance explained; 5-17 sites per zone including anchors).
+Per-paddock counts: 23 paddocks ×1, 5 ×2, 4 ×3, 1 ×4, 2 ×5, 4 ×6, 1 ×7; all sites inside
+paddocks, ≥46 m from the boundary, ≥250 m apart. Zone features: NDVI median/p10/p90/CV, barest
+blue (missing in Lost Trees, masked), clay, sand, SOC, pH, CEC, elevation, slope, yield_farm
+(21/40 paddocks, 72% of interior; missing handled by masked k-means, no imputation). Weights:
+NDVI 0.30 / barest 0.17 / soil 0.21 / yield_farm 0.17 / terrain 0.15. `--design zones` and
+`--design per_paddock` retain the no-anchor and legacy options.

@@ -338,9 +338,14 @@ parameters.
   `Ram`, two `Lost`. Join harvest files and DEM by `FieldId`/`field_id`, never by name.
 - **Barest-earth is a 2017-2020 snapshot**: paddocks that were plantation (or otherwise non-cropped) when the
   DEA composite was built show non-soil reflectance. `--barest-replace-fields "A,B"` substitutes the
-  recent Sentinel-2 bare-soil blue composite (level-matched) and drops BSI there.
-- **Hybrid zones exclude yield** — it is partial (21/40) and within-paddock relative; including it would either drop
-  paddocks or distort the zones. Yield still weights the per-paddock anchor and extra scores where present.
+  recent Sentinel-2 bare-soil blue composite (level-matched) and drops BSI there; `--barest-mask-fields "C"`
+  sets both barest layers missing in named paddocks with no substitute when even the recent composite
+  still shows canopy (e.g. tree plantation). Masked k-means and `paddock_design` re-normalise over the
+  remaining features (Lost Trees therefore uses NDVI/soil/terrain only).
+- **Zones include farm-relative yield where present** — `yield_farm` (21/40 paddocks, 72% of interior)
+  enters masked k-means; blocks without yield use the other features with weights re-normalised, no
+  imputation. The within-paddock `yield` index still weights site scoring only. Do not use raw yield
+  in zones or compare yield levels across paddocks from it.
 - **Harvest elevation is GPS height, not a survey** — per-file offsets can reach ~20 m when a
   file covers a different paddock with the same name; overlapping-season diffs are <1 m. Mosaic
   by `field_id`; CopDEM fill is offset-matched before use. Terrain is absolute farm-wide by
