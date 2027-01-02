@@ -423,3 +423,8 @@ Active boundaries refreshed from John Deere Operations Centre for the 47 fields 
 ## Snakes boundary addition (2027-01-02)
 
 User confirmed Snakes (66.8 ha, 2026 seeding canola) belongs to Crookys. Added to `boundaries.gpkg` (now 48 fields: Burrandong 30, Murroomba 11, Crookys 7), rerun canonical 59 sites = 41 anchors + 18 zone sites (3 per stratum), min clearance 56.4 m; prior run at `out_pre_snakes/`.
+
+
+## Snakes yield added (2027-01-02)
+
+Pulled Snakes 2026 harvest operation (Deere op `af63a97f-cbec-4e8a-b5cd-3a71fbb78ac5`) via deere-agent, extracted to `yield/extracted/2026/Crookys/`, updated catalog/manifest, reran canonical model. Snakes yield coverage 91.6%, one 2026 canola season, `yield_farm=0.64` at anchor S59; yield paddocks 22/41. Prior run `out_pre_snakes_yield/`.
