@@ -93,6 +93,25 @@ features, and report raw coverage, filled coverage and cell counts separately. `
 should distinguish `yield` (within-paddock site-scoring feature) from `yield_farm` (farm-relative
 zone feature); never infer that residual gaps are missing from the exported raster unless verified.
 
+## Adding a newly onboarded field's harvest
+
+A boundary pull does not pull harvest history. After adding a paddock boundary from Operations
+Centre, check its operations for each relevant season before accepting blank yield maps:
+
+1. Query the agent socket for `operations(field, season=YYYY)`. Each operation row has `id`,
+   `cropSeason` and `operationType`; a harvest op has `operationType == "harvest"`.
+2. Export it with `deere-agent export --field NAME --season YYYY --type harvest --output-dir <dir>`
+   (or `export-operation` for one operation ID). This writes a ZIP with the original shapefile
+   companions under `doc/`.
+3. Unzip the `doc/` files into `yield/extracted/<season>/<farm>/` (same naming convention as the
+   archive), append the shapefile row to `catalog.csv` and the archive row to `manifest.csv`.
+4. Confirm the metadata sidecar `FieldId` matches the boundary `field_id`, then rerun the full
+   model (not `--reuse-features`): `provenance.json` should show the field in `yield_farm.field_stats`
+   with `used=true` and finite coverage, and the yield-bearing paddock count should increase.
+5. If Operations Centre has no harvest op for the field/season, record the gap explicitly: the
+   paddock is a legitimate no-yield paddock, its yield maps stay blank, and its `yield_farm` is
+   missing (the masked model still uses its other features).
+
 ## CLI status (implemented)
 
 `select --yield-dir PATH` joins sidecar JSON `FieldId` to `field_id`, drops `VRYIELDMAS <= 0`
@@ -101,8 +120,12 @@ and produces two distinct outputs: `yield` is within-paddock-year-crop standardi
 scoring; `yield_farm` is farm crop-season standardised for zone definition where supported. Verify
 feature masks and fills after writing; do not assume the zone clusterer's mask support proves the
 saved feature retained missingness. `--yield-file PATH --yield-column COL` remains
-available for a single pre-aggregated raster/vector layer. Verified on the five-season archive (78 files, 2.75 M points): 21 of 40 in-scope paddocks
-used, Balgarup excluded (only file all-zero), load time ~30 s. Against a matched no-yield
+available for a single pre-aggregated raster/vector layer. Verified on the original five-season archive (78 files, 2.75 M points): 21 of 40 in-scope paddocks
+used, Balgarup excluded (only file all-zero), load time ~30 s; after refreshing the active
+boundaries and adding the newly onboarded Snakes 2026 harvest the current archive has 79 files
+and 22 of 41 in-scope paddocks with yield (48 boundary fields; 41 >=5 ha). Do not hardcode these
+counts without checking the current `provenance.json`: `yield.paddocks_with_yield` and
+`yield_farm.field_stats` are the authority. Against a matched no-yield
 baseline on the same NDVI 2022-2026/barest/soil features (`--reuse-features --skip-yield`,
 94 sites), the yield run gives 91 sites: five paddocks changed count (Middle 1→2, Sunnymia
 South 4→3, Wadara 3→2, Balgarup 4→3, Gravel Pit 5→4), previous sites in yield paddocks moved a

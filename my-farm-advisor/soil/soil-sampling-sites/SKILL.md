@@ -4,7 +4,7 @@ description: "Select soil sampling sites: zones and absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.21.0"
+  version: "1.21.1"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -17,6 +17,7 @@ Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybr
 
 ## Start here
 
+- For a new property, start with [references/next-farm-runbook.md](references/next-farm-runbook.md): boundary pull/filter/audit, harvest history check, generic model command, packaged zone-guide scripts (`scripts/zone_report.py`, `scripts/make_zone_page.py`) and the K-stability audit (`scripts/audit_k_stability.py`).
 - Read [GUIDE.md](GUIDE.md) for the method, data sources, and output schema. GUIDE's opening
   paragraph and §6 first weight bullet still quote the legacy per-paddock defaults; this SKILL
   and [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md) are current.
@@ -43,14 +44,18 @@ Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybr
   follow [references/deere-active-boundaries.md](references/deere-active-boundaries.md): pull the
   active-boundary GeoJSON from the deere-agent socket, join existing farm labels on `field_id`
   (an organization can contain other distant farms), write a clean single-layer GPKG, and rerun
-  the full model because boundary geometry changes alter masks and cached features.
+  the full model because boundary geometry changes alter masks and cached features. After adding
+  a newly onboarded field, check Operations Centre for its harvest operations too: a boundary
+  does not pull its yield history, and a missing harvest archive leaves that paddock blank in the
+  yield layers until the operation is exported into `yield/extracted` (see the harvest-archive
+  reference).
 - Read the soil routing table at [../soil-routing.md](../soil-routing.md) and the provider guides
   ([../australia-soil/GUIDE.md](../australia-soil/GUIDE.md), [../soilgrids-global/GUIDE.md](../soilgrids-global/GUIDE.md))
   when the working location is outside Australia.
 
 ## Review before calling a design complete
 
-For every zone/site plan, state the target first: covariate coverage, a farm/paddock mean, mean by stratum, operational management units, or a spatial soil map. These require different estimators and site layouts. When asked whether a proposed count is cost-effective, do not infer adequacy from density or sample count alone: separate exploratory validation, paddock coverage, stratum estimation, and variable-rate prescription objectives; compare lab + field travel costs against required analytes/depths, replication, precision, and operational resolution. A hybrid total of 40 purposive paddock anchors plus zone extras (18 in the current 58-site run) is not a set of independent stratum replicates. Before delivering, audit the actual output and code path—not only the method description—in this order:
+For every zone/site plan, state the target first: covariate coverage, a farm/paddock mean, mean by stratum, operational management units, or a spatial soil map. These require different estimators and site layouts. When asked whether a proposed count is cost-effective, do not infer adequacy from density or sample count alone: separate exploratory validation, paddock coverage, stratum estimation, and variable-rate prescription objectives; compare lab + field travel costs against required analytes/depths, replication, precision, and operational resolution. A hybrid total of 41 purposive paddock anchors plus zone extras (18 in the current 59-site run) is not a set of independent stratum replicates. Before delivering, audit the actual output and code path—not only the method description—in this order:
 
 1. Verify native support, units, depth, time window, uncertainty and provenance for each layer; resampling a coarse model to 10 m does not make it 10 m evidence.
 2. Trace missingness end-to-end from source to feature raster, block matrix and zone assignment. Check that permitted fills are distinguished from measured cells and residual gaps remain missing; never infer correct masking from metadata alone.
@@ -96,7 +101,7 @@ Dependencies: `pip install numpy pandas geopandas shapely rasterio pyproj scikit
 | Barest-earth exclusion | no | `--barest-replace-fields "A,B"` replaces DEA barest blue (drops BSI) in named paddocks with the recent Sentinel-2 bottom-quartile-NDVI blue composite, level-matched to DEA. `--barest-mask-fields "C"` sets both barest layers missing in named paddocks (no substitute) — use when even the recent composite still shows non-soil canopy (e.g. tree plantation); masked k-means and per-paddock design re-normalise over remaining features. Recorded in `provenance.json` -> `barest.replaced_fields` / `barest.masked_fields`. |
 | Weights | no | `--weights '{"ndvi":0.3,"barest":0.17,"soil":0.21,"yield":0.17,"terrain":0.15}'` overrides group weights (defaults: NDVI 0.30 / barest 0.17 / soil 0.21 / yield 0.17 / terrain 0.15). Setting a group to 0 removes it from zone/design features. For Greater Burrandong the soil group is set to 0 (`--weights '{"soil":0}'`) because SLGA ~90 m prediction intervals are much wider than between-stratum soil differences (see precision_agriculture_review/remediation_addendum_2027-01-02.md); use the no-soil K=6 run as the current zonal model and treat SLGA as a post-hoc / pilot covariate. |
 | Terrain (DEM) | no | Derived automatically from the `Elevation` column (metres) of the harvest shapefiles when `--yield-dir` is given: 10 m cell medians per file, median across files, light Gaussian smoothing; **`elev_abs` is absolute (m) farm-wide** — paddocks without harvest elevation are filled from Copernicus GLO-30, offset-matched (+5.4 m) — plus `slope_pct` (%). Disable with `--no-yield-dem`; disable only the fill with `--no-dem-fill`. Method/validation: [references/harvest-elevation-dem.md](references/harvest-elevation-dem.md). |
-| Design / budget | no | **Default `--design hybrid`**: `--total-sites` (90; current Burrandong canonical 58 = 40 anchors + 18 equal zone sites = 3 per stratum) = `--min-per-paddock` anchors (1 per paddock) + remaining sites across farm-wide zones in proportion to zone area (min 1 per zone), or evenly with `--zone-allocation equal`. Zone count `--farm-zones` defaults to automatic: inertia elbow over k=2..24 (the auto elbow picked K=8 here; the current canonical run uses `--farm-zones 6` after a stability audit showed K=6 is much more reproducible), or set it to override. `--design zones` drops the anchors; legacy `--design per_paddock` uses `--max-sites` (5), `--ha-per-site` (30), `--dispersion-target`, `--n-sites`, `--min-ha-per-site`, `--k-rule silhouette`. `--headland-m` defaults to 36 m; interior erosion = headland only. `--site-buffer-m` adds a separate site-centre clearance on top of the headland (e.g. 20 m when the 20 m plot must stay out of the headland => 56 m centre clearance), leaving the stratum definition unchanged. `--site-placement` defaults to `centroid` (purposive typical pixel; explanatory), or `random` / `spatial_balanced` (seeded probability-style / Halton-balanced zone-extra placement with spacing; records approximate inclusion probability). |
+| Design / budget | no | **Default `--design hybrid`**: `--total-sites` (90; current Burrandong canonical 59 = 41 anchors + 18 equal zone sites = 3 per stratum) = `--min-per-paddock` anchors (1 per paddock) + remaining sites across farm-wide zones in proportion to zone area (min 1 per zone), or evenly with `--zone-allocation equal`. Zone count `--farm-zones` defaults to automatic: inertia elbow over k=2..24 (the auto elbow picked K=8 here; the current canonical run uses `--farm-zones 6` after a stability audit showed K=6 is much more reproducible), or set it to override. `--design zones` drops the anchors; legacy `--design per_paddock` uses `--max-sites` (5), `--ha-per-site` (30), `--dispersion-target`, `--n-sites`, `--min-ha-per-site`, `--k-rule silhouette`. `--headland-m` defaults to 36 m; interior erosion = headland only. `--site-buffer-m` adds a separate site-centre clearance on top of the headland (e.g. 20 m when the 20 m plot must stay out of the headland => 56 m centre clearance), leaving the stratum definition unchanged. `--site-placement` defaults to `centroid` (purposive typical pixel; explanatory), or `random` / `spatial_balanced` (seeded probability-style / Halton-balanced zone-extra placement with spacing; records approximate inclusion probability). |
 
 ## Outputs
 
@@ -187,8 +192,7 @@ adaptive spacing and at least `headland_m` from the fence.
   `--yield-dir` writes both `yield` (per paddock-year-crop z, mean 0 per paddock — within-paddock
   pattern only, used for site scoring) and `yield_farm` (10 m cell yield standardised to the
   farm crop-season median/IQR, averaged across seasons — retains between- and within-paddock
-  differences). Zones use `yield_farm`; blocks in paddocks without yield (21/40 here, ~72% of
-  interior) are clustered by masked k-means: distance uses observed features with weights
+  differences). Zones use `yield_farm`; blocks in paddocks without yield (current Greater Burrandong: 22/41 paddocks have yield; blocks without yield are clustered by masked k-means: distance uses observed features with weights
   re-normalised, centroids update from observed entries; never zero-fill. Check yield adds
   signal beyond NDVI (Spearman ~0.27 with NDVI median, 0.31 with p90) and report coverage.
 - **Masked features must stay missing in the zone matrix.** `assemble_design` fills NaN→0 in
@@ -201,7 +205,7 @@ adaptive spacing and at least `headland_m` from the fence.
   strata (K=6, no SLGA soil); `zone_rows` separates the equal-allocated stratum sample
   (`zone_sites`, 3 here = 18 total) from paddock-coverage anchors (`anchor_sites`; 5–13 total sites per
   stratum including anchors). Several
-  strata have fewer than the n≥3–5 replicates needed for a mean, and all 40 paddocks have ≥1
+  strata have fewer than the n≥3–5 replicates needed for a mean, and all 41 paddocks have ≥1
   site. Zones are feature-space strata (not guaranteed contiguous) and centroid-near sites are
   not random replicates. For formal zone means: choose K and n with n≥3 (preferably 5), replace the
   centroid-near placement with seeded random/maximin spread within zones, write the depth/lab
@@ -216,7 +220,7 @@ adaptive spacing and at least `headland_m` from the fence.
   between absolute and relative does not change its strata — the allocation rule does.
 - **Yield gaps are never zero-filled.** `_fill_yield_gaps()` nearest-fills only within `--yield-fill-m`; cells still missing remain NaN and have `remaining_missing_cells` recorded per paddock. The selftest checks within-radius filling and beyond-radius NaN preservation.
 - **Anchors are coverage, not zone replicates.** `zone_rows` reports `zone_sites` and `anchor_sites` separately; use `zone_sites` for area-stratified zone estimates and report anchors separately unless a weighted joint estimator is defined.
-- **Yield-paddock preference is a placement rule, not a model change.** `--prefer-yield-paddocks` prefers zone-site candidates in paddocks whose interior has finite `yield_farm` on ≥50% of pixels; if a stratum lacks such candidates it falls back to any eligible pixel and records `placement_preference` (`yield_paddock`/`fallback`) in `sites.csv`. Keep strata, K and weights unchanged; check every stratum still reaches its target zone-site count and inspect per-stratum yield coverage before promoting. Current Burrandong run: all 18 zone sites fall in 10 yield paddocks, with 40 anchors still covering all 40 paddocks.
+- **Yield-paddock preference is a placement rule, not a model change.** `--prefer-yield-paddocks` prefers zone-site candidates in paddocks whose interior has finite `yield_farm` on ≥50% of pixels; if a stratum lacks such candidates it falls back to any eligible pixel and records `placement_preference` (`yield_paddock`/`fallback`) in `sites.csv`. Keep strata, K and weights unchanged; check every stratum still reaches its target zone-site count and inspect per-stratum yield coverage before promoting.  Current Burrandong run: all 18 zone sites fall in 10 yield paddocks, with 41 anchors still covering all 41 paddocks.
 - **Spatially balanced placement is probability-style, not yet exact.** `--site-placement spatial_balanced` orders candidates by a seeded Halton/BAS-style sequence within each zone and applies the same headland/spacing constraints; `random` picks a seeded feasible pixel. Both record `placement`, `candidate_pixels` and `approx_inclusion_prob` (`target / zone candidate pixels`). Hard spacing changes inclusion probabilities, so do not report design-based SEs from `approx_inclusion_prob` without exact or Monte-Carlo inclusion probabilities; anchors remain separate coverage sites.
 - **SLGA prediction intervals can exceed stratum separation.** Auditing the five soil attributes against the SLGA 5th-95th bands showed zone-mean ranges that are only 5-40% of the median interval half-width (clay 0.05, pH 0.10, sand 0.11, CEC 0.30, SOC 0.40). Treat SLGA as a broad modelled prior, not evidence that strata differ in soil; when the zone differences sit inside the prediction intervals, exclude SLGA from the primary strata and use the no-soil model (current Greater Burrandong canonical: `--farm-zones 6 --weights '{"soil":0}'`), carrying SLGA as a post-hoc/pilot covariate. The retrieval, ratio calculation and pixel-weighting options are in [references/slga-prediction-intervals.md](references/slga-prediction-intervals.md).
 - **NDVI includes in-paddock trees; yield is not a clean substitute.** Sentinel-2 NDVI sees any green canopy (crop, pasture, weeds, shelterbelts, scattered trees, plantations); SCL masks cloud, not vegetation, and the 36 m headland removes many fence lines but not internal trees. Lowering NDVI weight is reasonable where tree canopy is known, but do not move that weight wholesale to yield: yield covers only 21/40 paddocks and per-stratum finite coverage can be tiny (current K=6 zones 2-99%; one 'high-yield' stratum only 2% yield coverage). Shift to equal-ish weights or terrain/barest, report per-stratum yield coverage alongside any yield character, and do not call a stratum high-yield when support is negligible. Do not split the farm into yield/no-yield models as the primary design: yield availability is confounded with paddock size and landscape (yield paddocks mean 67.6 ha vs 28.9 ha, NDVI 0.35 vs 0.44, elevation 321 vs 302 m), creates two non-comparable strata, and leaves the no-yield group too small for K=6. Keep one farm-wide model and overlay yield inside observed paddocks. See [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md).
@@ -225,10 +229,11 @@ adaptive spacing and at least `headland_m` from the fence.
   remaining groups in `paddock_design` instead of receiving a neutral yield vote — with terrain
   present NDVI 0.361 / barest 0.205 / soil 0.253 / terrain 0.181; with neither yield nor terrain
   0.441 / 0.25 / 0.309; `provenance.json` records the groups used per paddock.
-- **Terrain is absolute and farm-wide.** Harvest-GPS elevation covers 21/40 paddocks; the other
-  19 are filled from Copernicus GLO-30 (median alignment offset +5.4 m, applied to two tiles),
-  validated at r = 0.9997 (0.48 m SD). The terrain group (weight 0.15) carries `elev_abs` 0.65 and
-  `slope_pct` 0.35. It resolves paddock-scale relief, not centimetre depressions.
+- **Terrain is absolute and farm-wide.** Harvest-GPS elevation covers the harvest-bearing
+  paddocks; the rest are filled from Copernicus GLO-30 (median alignment offset +5.4 m, applied
+  to two tiles), validated at r = 0.9997 (0.48 m SD). The terrain group (weight 0.15) carries
+  `elev_abs` 0.65 and `slope_pct` 0.35. It resolves paddock-scale relief, not centimetre
+  depressions.
 - **Gate before delivery.** Check the allocation against paddock size *and* dispersion: if a
   large, high-dispersion paddock receives fewer sites than a small, low-dispersion one, the k
   criterion is mis-specified. Reject the run, switch to the dispersion rule, and report the
