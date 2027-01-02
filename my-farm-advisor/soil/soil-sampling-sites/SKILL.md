@@ -4,7 +4,7 @@ description: "Select soil sampling sites: zones and absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.15.0"
+  version: "1.15.2"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -13,7 +13,7 @@ metadata:
 
 _Pick defensible soil-test sites from satellite, soil, yield and harvest-DEM evidence._
 
-Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybrid`): one purposive anchor per paddock in its dominant farm-wide class plus area-allocated extra sites. The anchors are added after extra-site allocation, so final counts including anchors are not necessarily proportional to class area. Centroid-nearest locations are not probability samples; assigning anchors a class label does not make them unbiased class replicates. Call these labels covariate strata unless contiguous, actionable management units and soil-property contrasts have been validated. K defaults to a max-distance-to-chord inertia heuristic over k=2..24; it is a project rule, not evidence that the data contain natural classes. `--design zones` drops anchors; legacy `--design per_paddock` uses one site per local stratum. None of these designs alone supports unbiased means, confidence intervals, or soil-property maps.
+Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybrid`): one purposive anchor per paddock in its dominant farm-wide class plus area-allocated extra sites. The anchors are added after extra-site allocation, so final counts including anchors are not necessarily proportional to class area. Centroid-nearest locations are not probability samples; assigning anchors a class label does not make them unbiased class replicates. Call these labels covariate strata unless contiguous, actionable management units and soil-property contrasts have been validated. K defaults to a max-distance-to-chord inertia heuristic over k=2..24; it is a project rule, not evidence that the data contain natural classes. When a seed/bootstrap stability audit shows a lower K is materially more reproducible, prefer that lower stable K and document the choice (the current Greater Burrandong canonical run is `--farm-zones 6 --weights '{"soil":0}'`; K=8 came from the auto elbow but K=6 had seed median ARI 0.998 vs 0.919). `--design zones` drops anchors; legacy `--design per_paddock` uses one site per local stratum. None of these designs alone supports unbiased means, confidence intervals, or soil-property maps.
 
 ## Start here
 
@@ -30,6 +30,11 @@ Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybr
   [references/design-review-gate.md](references/design-review-gate.md).
 - When the user asks what the zones represent or why sites are placed there, build the per-zone
   profiles and illustrated guide: [references/zone-explanation-guide.md](references/zone-explanation-guide.md).
+  Regenerate the profiles/figures then the HTML from the current `provenance.json`; old generators
+  hardcoded K, the headland erosion width, a soil-inclusive feature list and weight text — read
+  K, `zone_features`, `zone_weights`, `zone_sites`/`anchor_sites` from the run and follow the
+  generator traps in that reference. Heatmap convention for this user: **red = low, blue = high**
+  (`RdYlBu`, not `RdYlBu_r`); update the prose to match.
 - When auditing whether the strata differ in soil properties relative to model error, or fetching
   SLGA 5th/95th percentile layers, follow [references/slga-prediction-intervals.md](references/slga-prediction-intervals.md):
   fetch the `_05_`/`_95_` DAP components, depth-weight to 0-10 cm, and compare zone-mean range with
@@ -86,7 +91,7 @@ Dependencies: `pip install numpy pandas geopandas shapely rasterio pyproj scikit
 | Barest-earth exclusion | no | `--barest-replace-fields "A,B"` replaces DEA barest blue (drops BSI) in named paddocks with the recent Sentinel-2 bottom-quartile-NDVI blue composite, level-matched to DEA. `--barest-mask-fields "C"` sets both barest layers missing in named paddocks (no substitute) — use when even the recent composite still shows non-soil canopy (e.g. tree plantation); masked k-means and per-paddock design re-normalise over remaining features. Recorded in `provenance.json` -> `barest.replaced_fields` / `barest.masked_fields`. |
 | Weights | no | `--weights '{"ndvi":0.3,"barest":0.17,"soil":0.21,"yield":0.17,"terrain":0.15}'` overrides group weights (defaults: NDVI 0.30 / barest 0.17 / soil 0.21 / yield 0.17 / terrain 0.15). Setting a group to 0 removes it from zone/design features. For Greater Burrandong the soil group is set to 0 (`--weights '{"soil":0}'`) because SLGA ~90 m prediction intervals are much wider than between-stratum soil differences (see precision_agriculture_review/remediation_addendum_2027-01-02.md); use the no-soil K=6 run as the current zonal model and treat SLGA as a post-hoc / pilot covariate. |
 | Terrain (DEM) | no | Derived automatically from the `Elevation` column (metres) of the harvest shapefiles when `--yield-dir` is given: 10 m cell medians per file, median across files, light Gaussian smoothing; **`elev_abs` is absolute (m) farm-wide** — paddocks without harvest elevation are filled from Copernicus GLO-30, offset-matched (+5.4 m) — plus `slope_pct` (%). Disable with `--no-yield-dem`; disable only the fill with `--no-dem-fill`. Method/validation: [references/harvest-elevation-dem.md](references/harvest-elevation-dem.md). |
-| Design / budget | no | **Default `--design hybrid`**: `--total-sites` (90) = `--min-per-paddock` anchors (1 per paddock) + remaining sites across farm-wide zones in proportion to zone area (min 1 per zone). Zone count `--farm-zones` defaults to automatic: inertia elbow over k=2..24 (here K=8); set it to override. `--design zones` drops the anchors; legacy `--design per_paddock` uses `--max-sites` (5), `--ha-per-site` (30), `--dispersion-target`, `--n-sites`, `--min-ha-per-site`, `--k-rule silhouette`. `--headland-m` defaults to 36 m; interior erosion = headland only (plot radius is not added). `--site-placement` defaults to `centroid` (purposive typical pixel; explanatory), or `random` / `spatial_balanced` (seeded probability-style / Halton-balanced zone-extra placement with spacing; records approximate inclusion probability). |
+| Design / budget | no | **Default `--design hybrid`**: `--total-sites` (90) = `--min-per-paddock` anchors (1 per paddock) + remaining sites across farm-wide zones in proportion to zone area (min 1 per zone). Zone count `--farm-zones` defaults to automatic: inertia elbow over k=2..24 (the auto elbow picked K=8 here; the current canonical run uses `--farm-zones 6` after a stability audit showed K=6 is much more reproducible), or set it to override. `--design zones` drops the anchors; legacy `--design per_paddock` uses `--max-sites` (5), `--ha-per-site` (30), `--dispersion-target`, `--n-sites`, `--min-ha-per-site`, `--k-rule silhouette`. `--headland-m` defaults to 36 m; interior erosion = headland only. `--site-buffer-m` adds a separate site-centre clearance on top of the headland (e.g. 20 m when the 20 m plot must stay out of the headland => 56 m centre clearance), leaving the stratum definition unchanged. `--site-placement` defaults to `centroid` (purposive typical pixel; explanatory), or `random` / `spatial_balanced` (seeded probability-style / Halton-balanced zone-extra placement with spacing; records approximate inclusion probability). |
 
 ## Outputs
 
@@ -149,8 +154,11 @@ adaptive spacing and at least `headland_m` from the fence.
   anchors are assigned to their zone (`zone_id`, `role=anchor`) but reported separately from the area-allocated zone-stratum sample (`zone_sites` vs `anchor_sites`).
   Anchor spacing is enforced against all existing sites, including across paddock fences —
   without that, neighbouring anchors can land ~95 m apart. `--design zones` drops the anchors
-  (no per-paddock minimum). K defaults to the inertia elbow over k=2..24 (8 here, 52% weighted
-  variance explained; table in `selection.k_diagnostics`), not a budget formula. `yield_farm` is
+  (no per-paddock minimum). K is set with `--farm-zones`; the automatic inertia elbow over k=2..24 picked K=8 here
+  (52% custom weighted variance explained; table in `selection.k_diagnostics`), but the
+  stability audit selected **K=6** (seed median ARI 0.998 vs 0.919 at K=8), which is the
+  current canonical run. Prefer the lower stable K when reproducibility improves materially; K
+  remains a project decision, not a budget formula. `yield_farm` is
   the farm crop-season standardised yield (retains between-paddock level and within-paddock
   pattern); blocks without yield use the other features with weights re-normalised — masked
   k-means, no imputation (21/40 paddocks, 72% of interior here). Every site is inside the 36 m headland interior (≥36 m from fence); zones may span paddocks. Each site is the pixel nearest its zone
@@ -159,14 +167,17 @@ adaptive spacing and at least `headland_m` from the fence.
   (1..K). `--design hybrid` keeps the 1-anchor variant; `--design per_paddock` the old design.
 - **Zone count is chosen statistically, not from the site budget.** `--farm-zones` defaults to
   an inertia elbow (max distance to chord, Kneedle-style) over masked k-means fits k=2..24;
-  K=8 here, 52% weighted variance explained. `selection.k_diagnostics` stores inertia and
+  the auto elbow picked K=8 here (52% custom weighted variance explained), but a seed/bootstrap
+  stability audit showed K=8 median seed ARI 0.919 (min 0.573) versus K=6 0.998, so the current
+  canonical run is `--farm-zones 6` with SLGA soil excluded. `selection.k_diagnostics` stores inertia and
   variance-explained for every k; `--farm-zones K` overrides. On continuous covariates
   silhouette/CH favour very few clusters and variance explained rises smoothly (0.22 at k=2 to
   0.67 at k=24), so the elbow is a stated criterion, not proof of discrete classes. Inspect the
   curve: an automatic K at the endpoint or a jump usually means the elbow normalisation or the
   chord arithmetic is wrong (normalise decreasing inertia with a signed denominator, not
-  `max(eps, negative)`). Choose the largest stable k that meets a within-zone SD target and the
-  budget (K x n_min <= total, n_min >= 3). Protocol and numbers: design-review-gate.md §4b.
+  `max(eps, negative)`). Choose the lowest stable k that still meets the within-zone SD target and the
+  budget (K x n_min <= total, n_min >= 3); do not default to the elbow endpoint when a lower K is
+  materially more stable. Protocol and numbers: design-review-gate.md §4b.
 - **Farm-relative yield belongs in zone definition; within-paddock yield does not.**
   `--yield-dir` writes both `yield` (per paddock-year-crop z, mean 0 per paddock — within-paddock
   pattern only, used for site scoring) and `yield_farm` (10 m cell yield standardised to the
@@ -181,9 +192,10 @@ adaptive spacing and at least `headland_m` from the fence.
   block aggregation. Otherwise those pixels vote 0 (farm median) and count as observed; masked
   k-means must see them as missing and re-normalise that block's weights. Check the paddock's
   `groups_used` excludes the masked group and its sites carry NaN for those features.
-- **Zone means are planned, not yet measured.** With the hybrid default there are 8 farm-wide
-  strata; `zone_rows` separates the area-allocated stratum sample (`zone_sites`, 4–9 here) from
-  paddock-coverage anchors (`anchor_sites`; 5–17 total sites per zone including anchors). Several
+- **Zone means are planned, not yet measured.** The current canonical run has 6 farm-wide
+  strata (K=6, no SLGA soil); `zone_rows` separates the area-allocated stratum sample
+  (`zone_sites`, 4–12 here) from paddock-coverage anchors (`anchor_sites`; 6–21 total sites per
+  stratum including anchors). Several
   strata have fewer than the n≥3–5 replicates needed for a mean, and all 40 paddocks have ≥1
   site. Zones are feature-space strata (not guaranteed contiguous) and centroid-near sites are
   not random replicates. For formal zone means: choose K and n with n≥3 (preferably 5), replace the
@@ -200,7 +212,8 @@ adaptive spacing and at least `headland_m` from the fence.
 - **Yield gaps are never zero-filled.** `_fill_yield_gaps()` nearest-fills only within `--yield-fill-m`; cells still missing remain NaN and have `remaining_missing_cells` recorded per paddock. The selftest checks within-radius filling and beyond-radius NaN preservation.
 - **Anchors are coverage, not zone replicates.** `zone_rows` reports `zone_sites` and `anchor_sites` separately; use `zone_sites` for area-stratified zone estimates and report anchors separately unless a weighted joint estimator is defined.
 - **Spatially balanced placement is probability-style, not yet exact.** `--site-placement spatial_balanced` orders candidates by a seeded Halton/BAS-style sequence within each zone and applies the same headland/spacing constraints; `random` picks a seeded feasible pixel. Both record `placement`, `candidate_pixels` and `approx_inclusion_prob` (`target / zone candidate pixels`). Hard spacing changes inclusion probabilities, so do not report design-based SEs from `approx_inclusion_prob` without exact or Monte-Carlo inclusion probabilities; anchors remain separate coverage sites.
-- **SLGA prediction intervals can exceed stratum separation.** Auditing the five soil attributes against the SLGA 5th-95th bands showed zone-mean ranges that are only 5-40% of the median interval half-width (clay 0.05, pH 0.10, sand 0.11, CEC 0.30, SOC 0.40). Treat SLGA as a broad modelled prior, not evidence that strata differ in soil; the retrieval and ratio calculation are in [references/slga-prediction-intervals.md](references/slga-prediction-intervals.md).
+- **SLGA prediction intervals can exceed stratum separation.** Auditing the five soil attributes against the SLGA 5th-95th bands showed zone-mean ranges that are only 5-40% of the median interval half-width (clay 0.05, pH 0.10, sand 0.11, CEC 0.30, SOC 0.40). Treat SLGA as a broad modelled prior, not evidence that strata differ in soil; when the zone differences sit inside the prediction intervals, exclude SLGA from the primary strata and use the no-soil model (current Greater Burrandong canonical: `--farm-zones 6 --weights '{"soil":0}'`), carrying SLGA as a post-hoc/pilot covariate. The retrieval, ratio calculation and pixel-weighting options are in [references/slga-prediction-intervals.md](references/slga-prediction-intervals.md).
+- **NDVI includes in-paddock trees; yield is not a clean substitute.** Sentinel-2 NDVI sees any green canopy (crop, pasture, weeds, shelterbelts, scattered trees, plantations); SCL masks cloud, not vegetation, and the 36 m headland removes many fence lines but not internal trees. Lowering NDVI weight is reasonable where tree canopy is known, but do not move that weight wholesale to yield: yield covers only 21/40 paddocks and per-stratum finite coverage can be tiny (current K=6 zones 2-99%; one 'high-yield' stratum only 2% yield coverage). Shift to equal-ish weights or terrain/barest, report per-stratum yield coverage alongside any yield character, and do not call a stratum high-yield when support is negligible. See [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md).
 - **Yield is partial and re-weighted per paddock.** Only paddocks with finite yield on ≥80% of
   their interior get the yield group (weight 0.17). Paddocks without yield re-normalise the
   remaining groups in `paddock_design` instead of receiving a neutral yield vote — with terrain
@@ -241,7 +254,7 @@ adaptive spacing and at least `headland_m` from the fence.
   (equal groups; one shifted weighting, `--reuse-features` in a variant dir) and report the
   range of counts/movement instead of defending one weighting. Rationale, levels and the
   sensitivity protocol: [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md).
-- **Zero-weight groups must be skipped everywhere.** Setting a group to 0 (`--weights '{"soil":0}'`) must remove it from the design/zone feature list and from `paddock_design`; guard both with `float(gw.get(grp, 0.0)) <= 0` and check `selection.zone_features` omits it. Without the guard the code raises `KeyError` on a feature absent from `z_arrays`. Removing soil changed the Burrandong partition materially (zone ARI 0.525 vs with-soil, 49/90 sites within 100 m), so SLGA layers are not neutral.
+- **Zero-weight groups must be skipped everywhere.** Setting a group to 0 (`--weights '{"soil":0}'`) must remove it from the design/zone feature list and from `paddock_design`; guard both with `float(gw.get(grp, 0.0)) <= 0` and check `selection.zone_features` omits it. Without the guard the code raises `KeyError` on a feature absent from `z_arrays`. Removing soil changed the Burrandong partition materially (K=8 zone ARI 0.525 vs with-soil; K=6 ARI 0.41 vs with-soil, 49/90 sites within 100 m), so SLGA layers are not neutral.
 - **Changing the interior mask invalidates cached features.** `elev_abs`, `slope_pct` and
   `yield_farm` are built on the eroded interior and gated on finite coverage (0.95 for terrain,
   0.30 for yield_farm in `zone_features`). Widen or narrow `--headland-m` and cached

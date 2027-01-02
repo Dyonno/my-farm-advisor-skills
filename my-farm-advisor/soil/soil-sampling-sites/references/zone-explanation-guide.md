@@ -13,15 +13,21 @@ self-contained HTML guide.
   edges/headlands sample as `-1` (or 0 after +1) and cannot validate zones until zone labels are
 extended; report how many points actually fall inside.
 - Zone IDs are arbitrary k-means label order, not a quality ranking. Do not imply Z1 is "best".
+- **Generator drift is the main failure mode.** Old generators hardcoded `rasterize_eroded(..., 40)`
+  (while the current headland is 36 m), a soil-inclusive `CORE` feature list, `30 farm-wide`
+  cards, and an old fixed weight sentence. When K, the feature set, the headland mask or the
+  weight vector changes, update the profile/plot script to use the current headland width and
+  `provenance.json` -> `selection.zone_features`; derive K, `zone_sites`/`anchor_sites`, weights
+  and site totals from the run instead of hardcoding. Keep the old generator under a clearly
+  named backup (e.g. `make_page_v1_k8_soil.py`) so a later run does not regenerate the stale page.
 
 ## Profile each zone
 
 For each zone over its interior pixels:
 
 - area (pixels x 100 m2), paddock shares (count pixels by `field_idx`; list top 2-3 with %)
-- median of every zone-defining feature (NDVI median/p10/p90/CV, barest blue, clay, sand, SOC, pH,
-  CEC, elev_abs, slope, yield_farm where finite) and mean relative yield + yield coverage where finite
-- anomaly = (zone median - farm median) / farm IQR using the same features and interior mask
+- median of each **model** feature in `provenance.json` -> `selection.zone_features` (for a no-soil run this excludes clay, sand, SOC, pH and CEC) plus mean relative yield and yield coverage where finite; keep SLGA layers as labelled context columns only if you want to display them, never in the anomaly or character phrase
+- anomaly = (zone median - farm median) / farm IQR using only the model features and the current interior mask (read the current headland width; the default is 36 m, do not hardcode 40 m)
   (robust z; report the definition, not "standard deviation")
 - character phrase: the three largest |anomaly| >= 0.25, prefixed high/low (e.g. "low organic
   carbon; low slope; low elevation")
@@ -31,7 +37,9 @@ Save these as `zone_profiles.csv` beside the run.
 
 ## Figures that make it legible
 
-1. **Anomaly heatmap** (K rows x features): diverging palette, cell values annotated to 1 decimal
+1. **Anomaly heatmap** (K rows x features): diverging palette with the user’s convention
+   **red = low, blue = high** (`cmap="RdYlBu"`, not `RdYlBu_r`; update the page sentence to say
+   negative/red = lower, positive/blue = higher), cell values annotated to 1 decimal
    (`normalise -0.0 to 0.0`), colourbar labelled with the robust-z formula, widen the scale to
    cover extremes or note clipping (values can reach +/-3).
 2. **Overview** `map_zones.png` (already produced): zones + sites + sites-per-zone bars.
@@ -50,15 +58,18 @@ fail when opened standalone). Sections that work for a grower:
    re-normalised; K chosen by inertia elbow and weights/block size identified as project choices)
 2. Overview map
 3. Heatmap + how to read robust z
-4. Full table: zone, area, sites, character, elevation, pH, SOC, clay, NDVI median, yield, paddocks
-5. Zone cards: title, mini-map, character, key medians, site IDs, main paddocks
-6. How site placement works: zone sites are area-proportional (min 1), positions are near-zone-centroid
-   plus heterogeneity penalty and >= site-separation spacing; in the hybrid design each paddock's
-   anchor sits in its dominant zone and counts toward that zone's total. These are not random
-   replicates if zone means are the goal; say so.
+4. Full table: zone, area, **zone sites**, **anchors**, character, model feature medians; if SLGA values are shown, label them context-only and keep them out of the character
+5. Zone cards: title, mini-map, character, model medians, optional SLGA context, site IDs, main paddocks
+6. How site placement works: zone sites are area-allocated (min 1); positions are near-zone-centroid plus heterogeneity penalty and >= site-separation spacing. Anchors are paddock-coverage sites reported separately (`zone_sites` vs `anchor_sites`) and do not count toward an area-proportional zone sample. Say the points are not random replicates if zone means are the goal. Include the K-selection reason (e.g. K=6 chosen over K=8 for seed stability) and, when soil is excluded, a section with the prediction-interval-vs-stratum-range table explaining that SLGA is ~90 m modelled context, not a zone driver.
 7. Caveats and links (sites.csv, map_zones.png, zones.tif, report.md, zone_profiles.csv)
 
 Keep the generator as two scripts beside the page (profiles/figures; HTML assembly) so a rerun
-regenerates the guide when sites or zones change. When K or site counts per zone change, rerun
-it rather than editing numbers by hand — read K, site totals, variance explained and zone
-features from `provenance.json` so the page cannot drift from the run.
+regenerates the guide when sites or zones change. When K, site counts, headland or the model
+feature set change, rerun both scripts rather than editing numbers by hand: read K, site totals,
+`zone_sites`/`anchor_sites`, variance/stability, `zone_features` and `zone_weights` from
+`provenance.json` so the page cannot drift from the run. After rebuilding, check the generated
+page for the new K, the model feature list, the weight line and absence of old "30 zones" text;
+run the profiles/figures script before the HTML script and delete stale `images/zone_Z07..`
+thumbnails when K drops, otherwise old figures remain on disk and can be referenced by mistake.
+If a previous page used a different model (e.g. K=8 with soil), keep it clearly named as an old
+generator and do not leave it as the active `make_page.py`.

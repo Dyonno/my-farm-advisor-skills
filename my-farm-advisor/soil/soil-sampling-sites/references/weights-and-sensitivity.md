@@ -100,6 +100,29 @@ vs yield-focused management) before tuning; without an external soil-test target
 mostly overfits the covariates. Re-run the check on the current stack rather than quoting these
 numbers, and report the range instead of defending one weighting.
 
+## After excluding a group (renormalisation and partial-coverage caution)
+
+Removing a group changes every other group’s effective share. With SLGA soil set to 0 and the
+original priors kept, the Greater Burrandong K=6 no-soil weights renormalise to NDVI 0.38 /
+barest 0.22 / yield 0.22 / terrain 0.19 — NDVI is materially higher than its 0.30 input share.
+Revisit the weighting after any group exclusion; do not inherit the old weights unchanged. At
+fixed K=6 and soil=0, a small sweep gave: equal (0.25 each of NDVI/barest/yield/terrain) zone
+ARI 0.806 vs current and 70/90 sites within 100 m; NDVI-heavy (0.45 NDVI) ARI 0.556 and 56/90
+within 100 m; yield-heavy (0.40 yield) ARI 0.609 and 51/90 within 100 m. ARI is only a
+similarity diagnostic, not a quality score.
+
+Do not respond to NDVI tree/pasture contamination by moving weight wholesale to yield. Yield
+is partial-coverage and its finite share varies sharply by stratum: at K=6 no-soil the current
+zones range from 2% to 99% `yield_farm` coverage (one “high-yield” stratum was supported by
+only 2%); a yield-heavier test (NDVI .25 / barest .20 / yield .30 / terrain .25) left one
+stratum at 4% coverage while moving zones (ARI 0.762, 65/90 within 100 m). Report per-stratum
+yield coverage with any yield character, avoid a high-yield label when support is negligible,
+and prefer equal/terrain/barest weight over a large yield increase. NDVI is the most
+tree-sensitive layer (any green canopy, including in-paddock trees and plantations; SCL masks
+cloud, not trees; the 36 m headland removes many fence lines but not internal trees); lowering
+NDVI moderately is reasonable, especially the tree-sensitive p90/CV metrics, but validate with
+the field pilot rather than treating ARI as an objective.
+
 ## Group ablation — zero one group at a time
 
 Weight sweeps move the centre of the mix; group ablation shows which evidence the partition

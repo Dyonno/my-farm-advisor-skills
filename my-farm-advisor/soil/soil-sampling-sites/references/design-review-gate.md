@@ -11,7 +11,7 @@ The book distinguishes three designs that demand different evidence (guide §5; 
 
 | Objective | What it needs |
 |---|---|
-| **Covariate-span screen** — spread candidate sites over the layer distributions | One or a few sites per stratum. Default `--design hybrid`: 90 sites = one anchor per paddock (dominant zone) + the remainder across 8 farm-wide absolute zones (5–21 per zone including anchors); all 40 paddocks covered. `--design zones` drops the anchors and some small paddocks get none; the legacy `--design per_paddock` uses one site per paddock stratum (`k = n_sites`). |
+| **Covariate-span screen** — spread candidate sites over the layer distributions | One or a few sites per stratum. Default `--design hybrid`: 90 sites = one anchor per paddock (dominant zone) + the remainder across the current 6 farm-wide absolute strata (K=6 no-soil; 50 zone sites + 40 anchors, 6–21 per stratum including anchors); all 40 paddocks covered. `--design zones` drops the anchors and some small paddocks get none; the legacy `--design per_paddock` uses one site per paddock stratum (`k = n_sites`). |
 | **Zone mean estimate** — "what is the average pH/clay/OC in this zone" | 2–5 contiguous zones per paddock, **repeat samples within each zone**, allocated by zone area. Bramley's 150 ha example used 15 samples = 5 in each of 3 zones (p. 57); a 10-sample paddock gives ~4 samples to a zone occupying 40% of the area (p. 57). |
 | **Continuous property map** — interpolation/kriging | 150 ha needs ≥100–150 samples, preferably more (p. 57); ~100 is the minimum for a usable variogram (p. 56). The current 1 site per ~22 ha is ~15–20× sparser; never interpolate these sites into a map. |
 
@@ -74,8 +74,8 @@ Benchmarks: Filippi's commercial dryland farms sampled 1 per 80–100 ha (p. 61)
   leaves the per-paddock strata unchanged. The site count is set by the allocation rule, so
   challenge the rule (fixed farm budget vs per-paddock k + area floor), not the centring.
 - Do not let the total lab budget emerge from `sum(k)`: state a total, then allocate. The
-  default is hybrid: one anchor per paddock (dominant zone) plus farm-wide absolute zones at
-  K=8; `--design zones` drops the anchors and lets per-paddock counts fall to zero.
+  default is hybrid: one anchor per paddock (dominant zone) plus farm-wide absolute strata at
+  the current K=6 no-soil model; `--design zones` drops the anchors and lets per-paddock counts fall to zero.
 
 ## 4b. Choosing farm-wide zone count statistically
 
@@ -99,19 +99,22 @@ candidate k. On Burrandong's 12 absolute features (8,751 blocks) silhouette **pe
 variance explained rose smoothly (k=2 0.23, 5 0.42, 8 0.52, 15 0.62, 30 0.71) with no elbow. The
 lesson is general: continuous covariates give gradients, not discrete classes, so k-means
 statistics will not hand you 30. The elbow is a stated criterion, not proof of discrete classes.
-Choose K as the largest stable k that is (a) stable under resampling, (b) leaves within-zone SD
-of the decision properties below a stated target, and (c) leaves n >= 3 sites per zone within
-the budget (K <= total/n). Report K, the diagnostics and the chosen criterion as a project
-choice.
+Choose the **lowest** stable k that is (a) stable under resampling, (b) still resolves the
+decision properties to the stated within-zone SD target, and (c) leaves n >= 3 sites per zone
+within the budget (K <= total/n). When a lower K is materially more reproducible, prefer it
+(user preference is for the lower K); report K, the diagnostics and the chosen criterion as a
+project choice.
 
 Run an explicit stability audit before defending K. On the same masked block-mean matrix, fit
 K with multiple seeds and compare labels by Adjusted Rand Index; then resample 80% of blocks
 (with replacement or without), refit, predict all blocks from the centres, and compare with the
 baseline partition. Burrandong K=8 seed-stability median ARI was 0.919 (minimum 0.573) and
 80% bootstrap median ARI 0.877 (p10 0.598); K=6 was far more reproducible (seed median 0.998)
-than K=7 (0.538) or K=8. A moderate ARI means the elbow K is explanatory, not a unique natural
-number of strata; consider K=6, consensus clustering, or label uncertainty if stability matters
-more than within-farm resolution. Report cluster block counts too, not only ARI.
+than K=7 (0.538) or K=8. The user preferred the lower K; the current canonical run is **K=6 with
+SLGA soil excluded**, not the auto-elbow K=8. A moderate ARI means the elbow K is explanatory,
+not a unique natural number of strata; prefer the lower stable K, consensus clustering, or label
+uncertainty when stability matters more than within-farm resolution. Report cluster block counts
+too, not only ARI.
 
 ## 4c. Bringing yield into farm-wide zone definition
 
@@ -152,11 +155,13 @@ Design rationale and sensitivity checklist:
 
 - **Coarse model support and no-soil sensitivity.** SLGA estimates are native ~90 m models;
   resampling them to the 10 m grid does not make them 10 m evidence. Removing the soil group
-  (`--weights '{"soil":0}'`) changed the Burrandong partition materially (zone ARI 0.525 vs
-  with-soil; 49/90 sites within 100 m), so report whether the strata depend on modelled soil
-  layers and carry their prediction intervals when available. A zero-weight group must be
-  omitted from both the zone feature list and `paddock_design`; otherwise the run raises
-  `KeyError` on a feature absent from `z_arrays`.
+  (`--weights '{"soil":0}'`) changed the Burrandong partition materially: at K=8 the zone ARI
+  was 0.525 vs with-soil; at K=6 (current canonical) ARI 0.41 vs with-soil, 49/90 sites within
+  100 m, median move 72.5 m. Current Greater Burrandong decision: exclude SLGA from the primary
+  strata and use the K=6 no-soil model. Report whether strata depend on modelled soil layers and
+  carry prediction intervals when available. A zero-weight group must be omitted from both the
+  zone feature list and `paddock_design`; otherwise the run raises `KeyError` on a feature absent
+  from `z_arrays`.
 - **SLGA 5th-95th intervals usually swamp stratum differences.** Fetch the `_05_`/`_95_`
   components from the same DAP collections, depth-weight to 0-10 cm, and compare
   `range(zone means)` with the median `(p95-p05)/2`. At Burrandong the ratio was clay 0.05,

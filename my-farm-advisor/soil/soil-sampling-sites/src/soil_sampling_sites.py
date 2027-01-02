@@ -2148,6 +2148,7 @@ def write_report(
     plot_radius_m: float,
     headland_m: float,
     farm: str,
+    site_buffer_m: float = 0.0,
 ) -> None:
     counts = [int(r["n_sites"]) for r in paddock_rows if r["n_sites"] > 0]
     lines: list[str] = []
@@ -2204,8 +2205,8 @@ def write_report(
         lines.append("| " + " | ".join(vals) + " |")
     lines.append("")
     lines.append(f"Each site is a composite-sampling plot of radius {plot_radius_m} m (~{math.pi * plot_radius_m ** 2 / 10000:.2f} ha), "
-                 f"with its centre at least {headland_m:.0f} m inside the paddock boundary "
-                 f"(the production headland width; plot radius {plot_radius_m:.0f} m is the plot size, not added). `stratum_share_pct` is the share of that paddock's interior "
+                 f"with its centre at least {headland_m + site_buffer_m:.0f} m inside the paddock boundary "
+                 f"(production headland {headland_m:.0f} m plus site buffer {site_buffer_m:.0f} m; plot radius {plot_radius_m:.0f} m is plot size). `stratum_share_pct` is the share of that paddock's interior "
                  f"in the site's stratum. `dist_to_boundary_m` is the measured distance from the site point to the paddock boundary.")
     if meta.get("selection", {}).get("design") in ("hybrid", "zones"):
         lines.append("")
@@ -2622,13 +2623,25 @@ def select_hybrid(
             continue
         counts = np.bincount(zv, minlength=K)
         zdom = int(np.argmax(counts))
-        cand = mask_f & (labels_grid == zdom)
+        site_ok = getattr(args, "_site_allow", None)
+        if site_ok is None:
+            site_ok = interior
+        cand = mask_f & (labels_grid == zdom) & site_ok
+        relaxed = []
+        if not cand.any():
+            # no buffer-cleared pixel in the dominant zone: use any cleared pixel in the paddock first
+            cand = mask_f & site_ok
+            if cand.any():
+                relaxed.append("dominant_zone")
+            else:
+                cand = mask_f & (labels_grid == zdom)
+                if cand.any():
+                    relaxed.append("site_buffer")
         if not cand.any():
             continue
         sep = float(args.site_separation_m)
         tree = cKDTree(np.array(picked_xy)) if picked_xy else None
         chosen_rc = None
-        relaxed = []
         for attempt in range(4):
             cur = cand.copy()
             if tree is not None:
@@ -2643,7 +2656,7 @@ def select_hybrid(
                 r_, c_ = np.unravel_index(int(np.argmin(s_)), s_.shape)
                 chosen_rc = (int(r_), int(c_))
                 if attempt > 0:
-                    relaxed = ["separation"]
+                    relaxed.append("separation")
                 break
             sep = sep / 2.0
         if chosen_rc is None:
@@ -2686,8 +2699,11 @@ def select_hybrid(
             if tgt[z] > 0:
                 idx_in = np.nonzero(labels_px == z)[0]
                 d2 = d2_all[idx_in]
+                site_ok = getattr(args, "_site_allow", None)
+                if site_ok is None:
+                    site_ok = interior
                 for _ in range(int(tgt[z])):
-                    cand = labels_grid == z
+                    cand = (labels_grid == z) & site_ok
                     sc = np.full(grid.shape(), np.inf, dtype="float32")
                     sc[rows_all[idx_in], cols_all[idx_in]] = d2
                     sc = sc + 0.5 * hn
@@ -2830,6 +2846,12 @@ def run(args: argparse.Namespace) -> int:
     inside_all = field_idx > 0
     interior_idx = rasterize_eroded(gdf, grid, args.headland_m)
     interior = interior_idx > 0
+    site_buffer_m = float(getattr(args, "site_buffer_m", 0.0) or 0.0)
+    if site_buffer_m > 0:
+        site_allow = interior & (rasterize_eroded(gdf, grid, args.headland_m + site_buffer_m) > 0)
+    else:
+        site_allow = interior
+    args._site_allow = site_allow
     log_fn(f"Grid {grid.width}x{grid.height} @ {grid.res} m; {len(gdf)} paddocks; "
            f"interior fraction {interior.sum() / max(1, inside_all.sum()):.2%}")
 
@@ -3203,7 +3225,7 @@ def run(args: argparse.Namespace) -> int:
         "k_selection_by_paddock": "k_selection_by_paddock.csv", "features_npz": "features.npz",
     }
     (out_dir / "provenance.json").write_text(json.dumps(meta, indent=1, default=str))
-    write_report(out_dir, sites, paddock_rows, features, meta, design, gdf, args.plot_radius_m, args.headland_m, farm)
+    write_report(out_dir, sites, paddock_rows, features, meta, design, gdf, args.plot_radius_m, args.headland_m, farm, site_buffer_m=getattr(args, "site_buffer_m", 0.0))
     log_fn(f"Wrote {len(sites)} sites across {sum(1 for p in paddock_meta if p['n_sites'] > 0)} paddocks -> {out_dir}")
     return 0
 
@@ -3293,6 +3315,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--min-area-ha", type=float, default=5.0, help="drop paddocks smaller than this (default 5 ha; feedlots)")
     s.add_argument("--headland-m", type=float, default=36.0, help="production headland width; interior erosion = headland (default 36 m)")
     s.add_argument("--plot-radius-m", type=float, default=20.0)
+    s.add_argument("--site-buffer-m", type=float, default=0.0,
+                   help="extra clearance from paddock boundary for site centres, added to headland (e.g. 20 m plot radius => 56 m total)")
     s.add_argument("--site-separation-m", type=float, default=250.0, help="cap on site spacing inside a paddock (m)")
     s.add_argument("--design", choices=["hybrid", "zones", "per_paddock"], default="hybrid",
                    help="hybrid (default): 1 anchor per paddock + sites across farm-wide zones; zones: no paddock anchors; per_paddock: legacy k per paddock")

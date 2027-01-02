@@ -398,3 +398,8 @@ Typical WA wheatbelt farm (~2,000 ha, 40 paddocks) at 10 m:
 ## Greater Burrandong current decision (2027-01-02)
 
 The five SLGA soil attributes are excluded from the zonal model (`--weights '{"soil":0}'`) because the SLGA ~90 m 5th-95th prediction intervals are much larger than the between-stratum differences; the no-soil K=6 run is the current canonical `run_burrandong/out/`. SLGA remains a post-hoc/pilot covariate, not a zone driver. Re-enable it with a non-zero soil weight only for a deliberate sensitivity comparison.
+
+
+## Site buffer
+
+`--site-buffer-m 20` (Greater Burrandong current setting) constrains site centres to headland + plot radius = 56 m from the paddock boundary while keeping the stratum-definition interior at 36 m. This is a site-placement constraint only, not a change to zone features/areas.
