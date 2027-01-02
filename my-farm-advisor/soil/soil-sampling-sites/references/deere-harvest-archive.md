@@ -63,9 +63,11 @@ files can contain duplicate names (two "Triangle", two "Ram", two "Lost").
 3. **Aggregate** to the 10 m analysis grid: mean (median also fine) of valid points per cell;
    cells with no valid points -> NaN. Cells are the support for later z-scoring.
 4. **Normalise**: z-score within paddock-year-crop, then average the available seasons per pixel
-   -> a **relative yield index** (persistent within-paddock pattern, mean 0, sd 1). Do NOT
-   average raw t/ha across crops/seasons: canola vs barley differ ~2x and season effects are
-   large. Keep the latest season's raw t/ha for reporting only.
+   -> a **relative within-paddock yield index**. For a farm-wide yield layer, separately standardise
+   each crop-season against a defined farm reference and preserve its observation mask. Do NOT
+   average raw t/ha across crops/seasons: crop and season effects are large. Keep the latest
+   season's raw t/ha for reporting only. Record observed cells, permitted fills and residual
+   missing cells separately.
 5. **Season count** ranges 1-5 per paddock: flag single-season paddocks as noisier and consider
    down-weighting the yield group there.
 
@@ -82,20 +84,23 @@ per-paddock availability check drop it elsewhere; never add CV for a zero-centre
 
 ## Partial coverage and the stratification weight (implemented)
 
-Yield usually covers a subset of paddocks. `paddock_design` renormalises the yield weight over
-the remaining feature groups **for each paddock** (no-yield paddocks use NDVI 0.4375 / barest
-0.25 / soil 0.3125; yield pads use 0.35 / 0.20 / 0.25 / 0.20 on the farm-wide z arrays). Yield is
-never zero-filled as a neutral vote. `provenance.json` records `selection.paddock_design`
-(groups used per paddock) and `yield.field_stats` (seasons, crops, coverage, raw season medians).
-A paddock needs finite yield on at least `--yield-min-coverage` (default 0.8) of its interior;
-interior cell gaps up to `--yield-fill-m` (default 30 m) are nearest-filled first.
+Yield usually covers a subset of paddocks. `paddock_design` renormalises yield weight over
+available groups per paddock, but for `yield_farm` used in farm-wide zones, audit the mask through
+every stage: raw cells -> allowed nearest fill -> saved feature -> block observation mask. A
+paddock may pass `--yield-min-coverage` while retaining gaps; the 30 m fill does not imply all
+interior cells are supported. Keep residual cells NaN, reject blocks with no observed zone
+features, and report raw coverage, filled coverage and cell counts separately. `provenance.json`
+should distinguish `yield` (within-paddock site-scoring feature) from `yield_farm` (farm-relative
+zone feature); never infer that residual gaps are missing from the exported raster unless verified.
 
 ## CLI status (implemented)
 
-`select --yield-dir PATH` implements the recipe: joins sidecar JSON `FieldId` to
-`field_id`, drops `VRYIELDMAS <= 0` and `> --yield-max-t-ha` (15 t/ha), merges multi-crop
-paddock-years, aggregates 10 m cell means on the interior, z-scores within paddock-year-crop and
-averages seasons into the relative yield index. `--yield-file PATH --yield-column COL` remains
+`select --yield-dir PATH` joins sidecar JSON `FieldId` to `field_id`, drops `VRYIELDMAS <= 0`
+and `> --yield-max-t-ha` (15 t/ha), merges multi-crop paddock-years, aggregates 10 m cell means,
+and produces two distinct outputs: `yield` is within-paddock-year-crop standardised for site
+scoring; `yield_farm` is farm crop-season standardised for zone definition where supported. Verify
+feature masks and fills after writing; do not assume the zone clusterer's mask support proves the
+saved feature retained missingness. `--yield-file PATH --yield-column COL` remains
 available for a single pre-aggregated raster/vector layer. Verified on the five-season archive (78 files, 2.75 M points): 21 of 40 in-scope paddocks
 used, Balgarup excluded (only file all-zero), load time ~30 s. Against a matched no-yield
 baseline on the same NDVI 2022-2026/barest/soil features (`--reuse-features --skip-yield`,

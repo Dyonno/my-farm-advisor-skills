@@ -20,15 +20,16 @@ Benchmarks: Filippi's commercial dryland farms sampled 1 per 80–100 ha (p. 61)
 ## 2. What one-site-per-stratum / one-site-per-zone can and cannot claim
 
 - Cannot: zone mean ± uncertainty, within- vs between-zone spread test, or a property map.
-- Default `--design hybrid` places 1 anchor per paddock in its dominant farm-wide zone (largest
-  area share, nearest that zone's centroid) and allocates the remaining sites across K farm-wide
-  zones by area; here K=8, 5–21 sites per zone including anchors, all 40 paddocks covered. That
-  is a usable replicate structure to start estimating within-zone spread, but not yet a finished
-  zone-mean design: zones are feature-space strata that need not be contiguous, sites are
-  centroid-near rather than random, and property means await lab data. `--design zones` drops
-  the anchors, with 8 zones at 90 sites (some small paddocks get none). To formalise zone means:
-  set K and n explicitly (B ≈ K×n; n≥3, preferably 5), sample randomly/spread within each zone,
-  and write the depth/lab protocol.
+- Default `--design hybrid` places 1 purposive anchor per paddock in its dominant farm-wide class
+  (largest area share, nearest that class's centroid) and allocates only the extra sites by class
+  area; final totals including anchors are not necessarily area-proportional. Anchors are
+  assigned `zone_id`, but that does not make them probability-based class replicates. The classes
+  are feature-space strata that may be highly fragmented; centroid-near sites do not support
+  design-based class means/SEs. `--design zones` drops anchors and may leave paddocks without a
+  site. To formalise class means, decide whether anchors are separate paddock-coverage samples or
+  members of the class estimator; allocate all estimator samples consistently with area and the
+  intended estimand; use random/spatially balanced locations with known inclusion probabilities,
+  adequate replicates, and a fixed depth/lab protocol.
 - `--design hybrid` anchors are assigned to their zone and count toward zone totals, but they are
   paddock-representative locations in the dominant zone, not random zone replicates. Legacy per-paddock strata: call them **candidate strata**, not
   management zones; no "zone" or "map" language in the report while `n_sites == k` and k-means
@@ -75,12 +76,15 @@ Benchmarks: Filippi's commercial dryland farms sampled 1 per 80–100 ha (p. 61)
 
 Farm-wide zones are the default, in the hybrid design (anchors + zone sites). The user wants them
 data-driven (a fence must not change a zone) and expects K to be variability-driven, not a
-side-effect of the site budget. Implemented: `--farm-zones` defaults to an inertia elbow (max
-distance to chord, Kneedle-style) over masked k-means fits k=2..24 on the 40 m block feature
-matrix; Burrandong gives K=8 (52% weighted variance explained) and writes inertia/var_explained
-for every k to `selection.k_diagnostics`; `--farm-zones K` overrides. Verify the elbow curve: an
-automatic K at an endpoint or a jump means the chord arithmetic is wrong (normalise decreasing
-inertia with a signed denominator, not `max(eps, negative)`).
+side-effect of the site budget. Implemented: `--farm-zones` defaults to a max-distance-to-chord inertia heuristic over masked
+k-means fits on 40 m block means; `--farm-zones K` overrides. This is a project heuristic, not a
+statistical finding of natural classes. The search maximum is capped by `min(24, total_sites//3)`
+(subject to a lower bound), so changing the budget can change both the searched K range and the
+selected K. `selection.k_diagnostics` reports a custom masked inertia/variance metric; do not call
+it conventional K-means variance explained without defining its denominator. Compare candidates
+with standard metrics on a clearly defined common feature/missingness support, bootstrap stability,
+cluster sizes, spatial fragmentation, and class-specific minimum sample support. Verify the chord
+calculation and sensitivity to the search endpoints.
 
 Before claiming variability-led zones, run k-means on the same 40 m block-mean feature matrix for
 k = 2..~30 and report: inertia/variance explained, silhouette, Calinski-Harabasz, Davies-Bouldin,
@@ -111,13 +115,7 @@ Design rationale and sensitivity checklist:
    Keep a coverage mask, season count and annual maps; keep the within-paddock index separately
    for site scoring. Check whether yield adds information beyond NDVI (Burrandong point-level
    Spearman: NDVI median 0.27, p90 0.31, p10 -0.04, CV -0.02 - useful but modest).
-2. **Missing paddocks - no zero-fill.** Implemented: masked k-means where each block's distance
-   uses only the features it has, group weights renormalised per block (same principle as
-   `paddock_design`), centroids updated from observed values. Alternative: model imputation
-   (random forest / kNN trained on yield paddocks) only if held-out-paddock validation is
-   acceptable and results are stable. Conservative: cluster the complete layers first and use
-   yield as validation/refinement - test zone yield means (ANOVA/eta^2) on the 21 paddocks before
-   letting yield split zones.
+2. **Missing yield - do not assume masking works because the clustering supports a mask.** Trace `yield_farm` from raw point support through permitted nearest fill, feature `.npz`/GeoTIFF, 40 m blocks, and final observation mask. In the current implementation, residual interior cells beyond the 30 m fill can be assigned finite zero before clustering; preserve the raw/filled mask and set residuals back to NaN. Test an all-missing block explicitly (it must be rejected or handled by a defined fallback, not assigned arbitrarily). Afterward compare yield-included and yield-free zones, and inspect class-specific yield coverage/crop-season composition. Model imputation is an alternative only with held-out-paddock validation.
 3. Re-run the k diagnostics with yield in the feature set, keep annual maps and check rank
    reversals across seasons (pp. 47-49) and single-season paddocks. Report the missing-data
    choice and sensitivity (with vs without yield). On Burrandong the masked k-means with
@@ -151,10 +149,14 @@ Design rationale and sensitivity checklist:
 
 ## 7. Review deliverable
 
-Write `precision_agriculture_review.md` beside the run outputs with: verdict; a check table
-(guidance → what we did → Met/Partly/Gap); a **labelled new-calculations** table (density, sites
-per stratum, variance explained, single-site paddocks, season counts); priority changes; and
-what would change the advice. Cite printed pages, label new calculations, distinguish measured
-from plausible, and do not imply sampling density or thresholds are universal. The cheapest test
+Write `precision_agriculture_review.md` beside the run outputs with: verdict; scope/objective;
+severity-ranked findings; guidance → implementation → evidence → verdict table; labelled new
+calculations; and fix/keep/retest recommendations. Review sources at their native support and
+uncertainty; trace missing data through the actual raster and selection code; reconcile total
+samples, anchors and area allocation; quantify contiguity and site/plot zone overlap; separate
+measured facts from hypotheses. If a concern is suspected from code, calculate its current-run
+impact before calling it a material output defect. Cite printed PA in Practice III pages and
+external references, label project choices, and state retrieval limitations. Keep the executive
+verdict concise and the audit trail in the report. The cheapest test
 that changes the verdict: 2–3 samples inside two or three candidate strata — if within-stratum
 spread swamps the between-stratum difference, the strata are tuning noise, not structure.

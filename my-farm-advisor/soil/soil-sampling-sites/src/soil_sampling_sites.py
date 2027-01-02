@@ -893,6 +893,33 @@ def fetch_yield(
     return {"yield": arr.astype("float32")}, meta
 
 
+
+def _fill_yield_gaps(vals: np.ndarray, have: np.ndarray, mask_f: np.ndarray,
+                     grid: Grid, fill_m: float) -> tuple[np.ndarray, np.ndarray]:
+    """Nearest-fill missing yield cells within ``fill_m``; preserve NaN beyond it.
+
+    Returns (vals_out, filled_mask). Cells inside ``mask_f`` with no observation and no
+    nearby observed cell within ``fill_m`` remain NaN, so downstream masked clustering or
+    per-paddock design treats them as missing rather than as observed zero values.
+    """
+    out = np.array(vals, dtype="float32", copy=True)
+    out[~have & mask_f] = np.nan
+    filled = np.zeros(mask_f.shape, dtype=bool)
+    if fill_m and fill_m > 0:
+        miss = mask_f & ~have
+        if miss.any():
+            rr, cc = np.nonzero(have & mask_f)
+            if rr.size:
+                tree = cKDTree(np.c_[cc, rr] * grid.res)
+                q = np.argwhere(miss)
+                dist, ind = tree.query(np.c_[q[:, 1], q[:, 0]] * grid.res, k=1)
+                okf = dist <= fill_m
+                if okf.any():
+                    out[q[okf, 0], q[okf, 1]] = out[rr[ind[okf]], cc[ind[okf]]]
+                    filled[q[okf, 0], q[okf, 1]] = True
+    return out, filled
+
+
 def fetch_yield_dir(
     yield_dir: str | Path,
     grid: Grid,
@@ -1037,17 +1064,8 @@ def fetch_yield_dir(
         filled = 0
         if used:
             vals = acc / np.maximum(acc_n, 1)
-            if fill_m and fill_m > 0:
-                miss = mask_f & ~have
-                if miss.any():
-                    rr, cc = np.nonzero(have & mask_f)
-                    if len(rr):
-                        tree = cKDTree(np.c_[cc, rr] * grid.res)
-                        q = np.argwhere(miss)
-                        dist, ind = tree.query(np.c_[q[:, 1], q[:, 0]] * grid.res, k=1)
-                        ok = dist <= fill_m
-                        vals[q[ok, 0], q[ok, 1]] = vals[rr[ind[ok]], cc[ind[ok]]]
-                        filled = int(ok.sum())
+            vals, filled_mask = _fill_yield_gaps(vals, have, mask_f, grid, fill_m)
+            filled = int(filled_mask[mask_f].sum())
             feats["yield"][mask_f] = vals[mask_f]
         stats[str(gdf_fields["field_id"].iloc[fid - 1])] = {
             "field": name,
@@ -1056,6 +1074,7 @@ def fetch_yield_dir(
             "seasons_info": seasons_info,
             "coverage": round(cov, 3),
             "filled_cells": filled,
+            "remaining_missing_cells": int((~np.isfinite(vals) & mask_f).sum()) if used else int(mask_f.sum()),
             "used": used,
             "n_points": n_points_total,
             "n_points_valid": n_points_valid,
@@ -1206,21 +1225,17 @@ def fetch_yield_farm_feature(
         have = acc_n > 0
         cov = float((have & mask_f).sum()) / max(1, npx)
         used = cov >= min_coverage
+        filled = 0
+        remaining_missing = int(mask_f.sum())
         if used:
             vals = acc / np.maximum(acc_n, 1)
-            if fill_m and fill_m > 0:
-                miss = mask_f & ~have
-                if miss.any():
-                    rr, cc = np.nonzero(have & mask_f)
-                    if len(rr):
-                        tree = cKDTree(np.c_[cc, rr] * grid.res)
-                        q = np.argwhere(miss)
-                        dist, ind = tree.query(np.c_[q[:, 1], q[:, 0]] * grid.res, k=1)
-                        okf = dist <= fill_m
-                        vals[q[okf, 0], q[okf, 1]] = vals[rr[ind[okf]], cc[ind[okf]]]
+            vals, filled_mask = _fill_yield_gaps(vals, have, mask_f, grid, fill_m)
+            filled = int(filled_mask[mask_f].sum())
+            remaining_missing = int((~np.isfinite(vals) & mask_f).sum())
             feats["yield_farm"][mask_f] = vals[mask_f]
         stats[str(gdf_fields["field_id"].iloc[fid - 1])] = {
             "field": str(gdf_fields["field"].iloc[fid - 1]), "coverage": round(cov, 3),
+            "filled_cells": filled, "remaining_missing_cells": remaining_missing,
             "used": used, "seasons": [int(v) for v in seasons],
         }
     meta = {
@@ -1582,10 +1597,12 @@ def paddock_design(
     available: dict[str, list[str]] = {}
     total = 0.0
     for grp, feats in design_meta["group_features"].items():
+        if float(gw_in.get(grp, 0.0)) <= 0:
+            continue
         ok = []
         for f in feats:
             arr = features.get(f)
-            if arr is None:
+            if arr is None or f not in z_arrays:
                 continue
             if float(np.isfinite(arr[mask_f]).mean()) >= min_coverage:
                 ok.append(f)
@@ -2223,7 +2240,7 @@ def write_report(
                      f"{selm.get('anchors')} anchor(s) — one per paddock, placed in the paddock's dominant farm-wide zone "
                          "(nearest that zone's centroid) — plus "
                          f"{selm.get('extra_sites')} extra sites allocated across **{selm.get('farm_zones')} farm-wide zones** in "
-                         "proportion to zone area (largest remainder). Anchors are assigned to their zone and count toward zone totals. "
+                         "proportion to zone area (largest remainder). Anchors are paddock-coverage sites (role=anchor) and are reported separately; zone_sites are the area-allocated zone-stratum sample, not the total including anchors. "
                          "Zones are k-means clusters of 40 m block means over the whole farm using the complete **absolute** layers ("
                          + ", ".join(selm.get("zone_features", [])) + "); "
                          + ("farm-relative yield (`yield_farm`, farm crop-season standardised) is included via masked k-means — "
@@ -2428,22 +2445,23 @@ def select_hybrid(
     seps: list[float] = []
     picked_xy: list[tuple[float, float]] = []
     zone_rows: list[dict[str, Any]] = []
+    rng_place = np.random.default_rng(42)
     info: dict[str, Any] = {"anchors": 0, "extra_target": 0, "farm_zones": 0,
                             "zone_features": [], "total_target": total}
 
     # ---------------- zone feature matrix (absolute + yield_farm where present)
+    gw = design["group_weights_input"]
     zone_groups: dict[str, list[str]] = {}
     for grp, feats in design["group_features"].items():
-        if grp == "yield":
+        if grp == "yield" or float(gw.get(grp, 0.0)) <= 0:
             continue
         ok = []
         for f in feats:
             arr = features.get(f)
-            if arr is not None and float(np.isfinite(arr[interior]).mean()) >= 0.95:
+            if arr is not None and f in z_arrays and float(np.isfinite(arr[interior]).mean()) >= 0.95:
                 ok.append(f)
         if ok:
             zone_groups[grp] = ok
-    gw = design["group_weights_input"]
     zone_feats: list[str] = []
     zone_w: list[float] = []
     for grp, feats in zone_groups.items():
@@ -2537,7 +2555,8 @@ def select_hybrid(
                  "zone_labels": labels_grid, "k_method": kmethod, "k_diagnostics": k_diag,
                  "zone_weights": {f: round(float(w), 3) for f, w in zip(zone_feats, zone_w_arr)},
                  "yield_farm_in_zones": has_yf,
-                 "yield_farm_coverage": round(float(np.isfinite(yf[interior]).mean()), 3) if yf is not None else 0.0})
+                 "yield_farm_coverage": round(float(np.isfinite(yf[interior]).mean()), 3) if yf is not None else 0.0,
+                 "zone_estimand": "paddock-coverage anchors are separate from the area-allocated zone-stratum sample; use zone_sites for zone estimates and report anchors separately"})
 
     # ---------------- paddock metadata + anchors in each paddock's dominant zone
     for fid in fids:
@@ -2646,8 +2665,13 @@ def select_hybrid(
                                 dist, _ = tree.query(np.c_[xs, ys], k=1)
                                 cur[rr[dist < sep], cc[dist < sep]] = False
                         if cur.any():
-                            s_ = np.where(cur, sc, np.inf)
-                            r_, c_ = np.unravel_index(int(np.argmin(s_)), s_.shape)
+                            if str(getattr(args, "site_placement", "centroid")) == "random":
+                                rr_, cc_ = np.nonzero(cur)
+                                ii_ = int(rng_place.integers(len(rr_)))
+                                r_, c_ = int(rr_[ii_]), int(cc_[ii_])
+                            else:
+                                s_ = np.where(cur, sc, np.inf)
+                                r_, c_ = np.unravel_index(int(np.argmin(s_)), s_.shape)
                             chosen_rc = (int(r_), int(c_))
                             break
                         sep = sep / 2.0
@@ -2664,13 +2688,19 @@ def select_hybrid(
                         "field": field_names[fid - 1] if 1 <= fid <= len(field_names) else "outside",
                         "score": float(sc[r_, c_]), "constraints_relaxed": [],
                         "anchor": False, "zone_id": z + 1, "role": "zone",
+                        "placement": str(getattr(args, "site_placement", "centroid")),
+                        "candidate_pixels": int(np.count_nonzero(labels_grid == z)),
+                        "approx_inclusion_prob": round(float(tgt[z]) / max(1, int(np.count_nonzero(labels_grid == z))), 5),
                     })
                     picked_xy.append((x, y))
                     site_ids.append(f"{x:.0f},{y:.0f}")
             zone_rows.append({"zone": z + 1, "area_ha": round(area_ha, 1),
                               "target_sites": int(tgt[z]), "picked_sites": len(site_ids)})
         for zr_ in zone_rows:
-            zr_["total_sites"] = int(sum(1 for s_ in all_chosen if int(s_.get("zone_id", 0)) == int(zr_["zone"])))
+            zid = int(zr_["zone"])
+            zr_["anchor_sites"] = int(sum(1 for s_ in all_chosen if int(s_.get("zone_id", 0)) == zid and s_.get("anchor")))
+            zr_["zone_sites"] = int(sum(1 for s_ in all_chosen if int(s_.get("zone_id", 0)) == zid and not s_.get("anchor")))
+            zr_["total_sites"] = int(sum(1 for s_ in all_chosen if int(s_.get("zone_id", 0)) == zid))
 
     # ---------------- per-paddock bookkeeping and ordering
     by_field: dict[int, list[dict[str, Any]]] = {}
@@ -3083,11 +3113,13 @@ def run(args: argparse.Namespace) -> int:
             "k_diagnostics": hybrid_info.get("k_diagnostics", []),
             "yield_farm_in_zones": hybrid_info.get("yield_farm_in_zones", False),
             "yield_farm_coverage": hybrid_info.get("yield_farm_coverage"),
+            "site_placement": str(getattr(args, "site_placement", "centroid")),
+            "zone_estimand": hybrid_info.get("zone_estimand"),
             "site_separation_m_cap": args.site_separation_m,
             "zone_rows": zone_rows,
             "strata_res_m": args.strata_res_m,
             "paddock_summary": paddock_rows,
-            "note": "Hybrid farm-wide budget: one anchor site per paddock plus extra sites allocated across farm-wide absolute zones in proportion to zone area. Yield is excluded from zone definition (partial coverage, within-paddock relative); group weights renormalise per paddock when a group is absent.",
+            "note": "Hybrid farm-wide budget: one anchor site per paddock (paddock coverage; role=anchor) plus extra sites (role=zone) allocated across farm-wide covariate strata in proportion to zone area. Anchors are reported separately and are not unbiased zone-mean replicates; zone_sites are the area-allocated stratum sample. Strata are covariate classes, not contiguous management zones. Yield_farm is included where available via masked k-means; missing values are never zero-filled.",
             "paddock_design": {m["field_id"]: {"groups_used": m.get("groups_used"), "yield_used": m.get("yield_used"),
                                                 "terrain_used": m.get("terrain_used")} for m in paddock_meta},
         }
@@ -3175,7 +3207,15 @@ def selftest() -> int:
     rows_v, k_v = choose_k(X, max_sites=5, rule="dispersion", dispersion_target=0.5, area_ha=120, ha_per_site=20)
     assert k_h == 1, f"homogeneous paddock should get 1 site, got {k_h}: {rows_h}"
     assert k_v >= 3 and k_v > k_h, f"variable large paddock should get more sites, got {k_v}: {rows_v}"
-    print(f"selftest OK: silhouette k={k}, dispersion homogeneous k={k_h} / variable k={k_v}, sites={len(chosen)}")
+    # gap-fill regression: nearest fill only within radius; beyond it must remain NaN
+    vals_t = np.zeros((10, 10), dtype="float32"); have_t = np.zeros((10, 10), dtype=bool); mask_t = np.ones((10, 10), dtype=bool)
+    vals_t[5, 5] = 2.0; have_t[5, 5] = True
+    grid_t = Grid(from_origin(0.0, 100.0, 10.0, 10.0), 10, 10)
+    out_t, filled_t = _fill_yield_gaps(vals_t, have_t, mask_t, grid_t, 30.0)
+    assert np.isclose(out_t[5, 7], 2.0), "within-radius yield gap was not filled"
+    assert np.isnan(out_t[5, 9]), "yield gap beyond fill radius should remain NaN"
+    assert bool(filled_t[5, 7]) and not bool(filled_t[5, 9]), "fill mask did not mark only the within-radius gap"
+    print(f"selftest OK: silhouette k={k}, dispersion homogeneous k={k_h} / variable k={k_v}, sites={len(chosen)}; yield gap fill preserves NaN")
     return 0
 
 
@@ -3206,6 +3246,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="hybrid (default): 1 anchor per paddock + sites across farm-wide zones; zones: no paddock anchors; per_paddock: legacy k per paddock")
     s.add_argument("--total-sites", type=int, default=90, help="hybrid target total sites across the farm")
     s.add_argument("--farm-zones", type=int, default=None, help="hybrid: number of farm-wide zones (default round(total/3))")
+    s.add_argument("--site-placement", choices=["centroid", "random"], default="centroid",
+                   help="zone extra placement: centroid (purposive typical pixel, default) or random (seeded random within zone with spacing)")
     s.add_argument("--min-per-paddock", type=int, default=1, help="hybrid: anchor sites per paddock")
     s.add_argument("--k-rule", choices=["dispersion", "silhouette"], default="dispersion",
                    help="dispersion: within-stratum RMS target + area floor (default); silhouette: legacy rule")

@@ -169,7 +169,7 @@ interiors; interior erosion is `--headland-m` default 36 m only (plot radius 20 
 
 - `--total-sites` (default 90) = `--min-per-paddock` anchors (1 per paddock, placed in the paddock's dominant zone nearest that zone's centroid) plus the remainder
   allocated across K zones, at least one zone site per zone and the remainder by zone area;
-  anchors get their zone id and count toward zone totals (4-20 sites per zone here). K is chosen by an inertia elbow (max distance to chord, Kneedle-style)
+  anchors get their zone id but are reported separately from the area-allocated zone-stratum sample (`zone_rows`: `zone_sites`, `anchor_sites`; use `zone_sites` for zone estimates). K is chosen by an inertia elbow (max distance to chord, Kneedle-style)
   over masked k-means fits k=2..24 unless `--farm-zones` is set (here K=8, 52% weighted variance
   explained; 5-21 sites per zone including anchors). Diagnostics are stored in `selection.k_diagnostics`; this
   replaces the old round(total/3) rule;
@@ -180,7 +180,7 @@ interiors; interior erosion is `--headland-m` default 36 m only (plot radius 20 
   interior). K chosen by inertia elbow over k=2..24 (`--farm-zones` overrides);
 - extras apportioned by zone area (largest remainder), with at least one per zone when extras
   allow (here 50 extras over 8 zones → 3–9 extras per zone, plus 40 anchors);
-- within a zone each site is the pixel nearest the zone centroid (± local heterogeneity penalty),
+- within a zone the default extra site is the pixel nearest the zone centroid (± local heterogeneity penalty); `--site-placement random` uses a seeded random feasible pixel and records `placement`, `candidate_pixels` and approximate inclusion probability,
   keeping ≥ `--site-separation-m` from every selected site (halved then ignored if needed);
 - per-paddock site counts are at least 1 (anchors) and otherwise an outcome; `sites.csv` records
   `zone_id` (1..K) and `role` (anchor/zone). `provenance.json` -> `selection.zone_rows` with

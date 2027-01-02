@@ -4,7 +4,7 @@ description: "Select soil sampling sites: zones and absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.12.3"
+  version: "1.13.0"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -13,14 +13,7 @@ metadata:
 
 _Pick defensible soil-test sites from satellite, soil, yield and harvest-DEM evidence._
 
-Default design is a **hybrid farm-wide zone budget** (`--design hybrid`): 90 sites = one anchor
-per paddock (placed in the paddock's dominant farm-wide zone, nearest that zone's centroid) plus
-the remainder across K farm-wide **absolute** zones (NDVI, barest-earth, soil, elevation, slope,
-farm-relative yield), proportional to zone area with at least one per zone. K defaults to an
-inertia elbow over k=2..24 (8 here). `--design zones` drops the paddock anchors; the legacy
-`--design per_paddock` option uses one site per stratum (`--max-sites`, 1-5).
-It does not prescribe fertiliser rates or replace a soil test — it builds a sampling design
-from your layers and returns sites with rationale and provenance.
+Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybrid`): one purposive anchor per paddock in its dominant farm-wide class plus area-allocated extra sites. The anchors are added after extra-site allocation, so final counts including anchors are not necessarily proportional to class area. Centroid-nearest locations are not probability samples; assigning anchors a class label does not make them unbiased class replicates. Call these labels covariate strata unless contiguous, actionable management units and soil-property contrasts have been validated. K defaults to a max-distance-to-chord inertia heuristic over k=2..24; it is a project rule, not evidence that the data contain natural classes. `--design zones` drops anchors; legacy `--design per_paddock` uses one site per local stratum. None of these designs alone supports unbiased means, confidence intervals, or soil-property maps.
 
 ## Start here
 
@@ -40,6 +33,20 @@ from your layers and returns sites with rationale and provenance.
 - Read the soil routing table at [../soil-routing.md](../soil-routing.md) and the provider guides
   ([../australia-soil/GUIDE.md](../australia-soil/GUIDE.md), [../soilgrids-global/GUIDE.md](../soilgrids-global/GUIDE.md))
   when the working location is outside Australia.
+
+## Review before calling a design complete
+
+For every zone/site plan, state the target first: covariate coverage, a farm/paddock mean, mean by stratum, operational management units, or a spatial soil map. These require different estimators and site layouts. Before delivering, audit the actual output and code path—not only the method description—in this order:
+
+1. Verify native support, units, depth, time window, uncertainty and provenance for each layer; resampling a coarse model to 10 m does not make it 10 m evidence.
+2. Trace missingness end-to-end from source to feature raster, block matrix and zone assignment. Check that permitted fills are distinguished from measured cells and residual gaps remain missing; never infer correct masking from metadata alone.
+3. Reconcile zone areas, extra-site targets, anchors and final sample counts. If anchors are added after area allocation, do not call final counts area-proportional or include anchors in class means without a defensible estimator.
+4. Quantify class contiguity/fragmentation, effective native resolution, composite-plot zone overlap, tail coverage, and the sample support within every class. A raster label is not automatically a management unit.
+5. Distinguish purposive centroid/typical-point selection from probability sampling. Do not report unbiased means/SEs from purposive sites. For design-based estimates, use a random or spatially balanced design with known inclusion probabilities and appropriate weights.
+6. Test K with stability/resampling and alternatives; an elbow is a documented heuristic, and custom masked inertia/variance explained is not standard K-means variance explained. Hold K fixed in weight comparisons and compare class labels and site locations separately.
+7. Reconcile claims against PA in Practice III and the relevant topical references. Label project choices, calculated diagnostics, assumptions, and limitations; do not claim a soil map without independent validation.
+
+For this workflow, follow [references/design-review-gate.md](references/design-review-gate.md). The current implementation’s `yield_farm` path can write residual unfilled interior cells as finite zero after the 30 m fill; inspect the actual raster and preserve the observation/fill mask before treating yield as successfully masked.
 
 ## When to use this workflow
 
@@ -73,9 +80,9 @@ Dependencies: `pip install numpy pandas geopandas shapely rasterio pyproj scikit
 | Field boundaries | yes | GeoJSON/GPKG/shapefile polygon layer, any CRS. `field` (or `--name-column`) names paddocks; `field_id` disambiguates duplicate names; `country` drives soil routing. |
 | Yield | no | `--yield-dir` = folder of per-paddock-year Deere harvest shapefiles + metadata JSON (join `FieldId` = `field_id`; cleaned, 10 m cell means, per paddock-year-crop z averaged into a multi-year relative yield index). Or `--yield-file`/`--yield-column` for one raster/vector layer (kg/ha auto-converts to t/ha). Use `--skip-yield` (with `--reuse-features`) to produce a matched no-yield baseline from the same feature stack. Schema, cleaning thresholds and normalisation: [references/deere-harvest-archive.md](references/deere-harvest-archive.md). Above the chat attachment limit, ask for a 10 m GeoTIFF, a slim zipped CSV/GPKG, a download URL, or a workspace path; poll the file size and `unzip -t` before parsing. |
 | Barest-earth exclusion | no | `--barest-replace-fields "A,B"` replaces DEA barest blue (drops BSI) in named paddocks with the recent Sentinel-2 bottom-quartile-NDVI blue composite, level-matched to DEA. `--barest-mask-fields "C"` sets both barest layers missing in named paddocks (no substitute) — use when even the recent composite still shows non-soil canopy (e.g. tree plantation); masked k-means and per-paddock design re-normalise over remaining features. Recorded in `provenance.json` -> `barest.replaced_fields` / `barest.masked_fields`. |
-| Weights | no | `--weights '{"ndvi":0.3,"barest":0.17,"soil":0.21,"yield":0.17,"terrain":0.15}'` overrides group weights (defaults: NDVI 0.30 / barest 0.17 / soil 0.21 / yield 0.17 / terrain 0.15). |
+| Weights | no | `--weights '{"ndvi":0.3,"barest":0.17,"soil":0.21,"yield":0.17,"terrain":0.15}'` overrides group weights (defaults: NDVI 0.30 / barest 0.17 / soil 0.21 / yield 0.17 / terrain 0.15). Setting a group to 0 removes it from zone/design features. |
 | Terrain (DEM) | no | Derived automatically from the `Elevation` column (metres) of the harvest shapefiles when `--yield-dir` is given: 10 m cell medians per file, median across files, light Gaussian smoothing; **`elev_abs` is absolute (m) farm-wide** — paddocks without harvest elevation are filled from Copernicus GLO-30, offset-matched (+5.4 m) — plus `slope_pct` (%). Disable with `--no-yield-dem`; disable only the fill with `--no-dem-fill`. Method/validation: [references/harvest-elevation-dem.md](references/harvest-elevation-dem.md). |
-| Design / budget | no | **Default `--design hybrid`**: `--total-sites` (90) = `--min-per-paddock` anchors (1 per paddock) + remaining sites across farm-wide zones in proportion to zone area (min 1 per zone). Zone count `--farm-zones` defaults to automatic: inertia elbow over k=2..24 (here K=8); set it to override. `--design zones` drops the anchors; legacy `--design per_paddock` uses `--max-sites` (5), `--ha-per-site` (30), `--dispersion-target`, `--n-sites`, `--min-ha-per-site`, `--k-rule silhouette`. `--headland-m` defaults to 36 m; interior erosion = headland only (plot radius is not added). |
+| Design / budget | no | **Default `--design hybrid`**: `--total-sites` (90) = `--min-per-paddock` anchors (1 per paddock) + remaining sites across farm-wide zones in proportion to zone area (min 1 per zone). Zone count `--farm-zones` defaults to automatic: inertia elbow over k=2..24 (here K=8); set it to override. `--design zones` drops the anchors; legacy `--design per_paddock` uses `--max-sites` (5), `--ha-per-site` (30), `--dispersion-target`, `--n-sites`, `--min-ha-per-site`, `--k-rule silhouette`. `--headland-m` defaults to 36 m; interior erosion = headland only (plot radius is not added). `--site-placement` defaults to `centroid` (purposive typical pixel; explanatory) or `random` (seeded probability-style zone-extra placement with spacing; records approximate inclusion probability). |
 
 ## Outputs
 
@@ -135,7 +142,7 @@ adaptive spacing and at least `headland_m` from the fence.
   It allocates the remaining `--total-sites` (90) across K farm-wide
   absolute zones (40 m block means of NDVI, barest, soil, elevation, slope, **farm-relative
   yield**), proportional to zone area, at least one per zone. Every paddock therefore has ≥1 site;
-  anchors are assigned to their zone (`zone_id`, `role=anchor`) and count toward zone totals.
+  anchors are assigned to their zone (`zone_id`, `role=anchor`) but reported separately from the area-allocated zone-stratum sample (`zone_sites` vs `anchor_sites`).
   Anchor spacing is enforced against all existing sites, including across paddock fences —
   without that, neighbouring anchors can land ~95 m apart. `--design zones` drops the anchors
   (no per-paddock minimum). K defaults to the inertia elbow over k=2..24 (8 here, 52% weighted
@@ -184,6 +191,8 @@ adaptive spacing and at least `headland_m` from the fence.
   (crop/season effects) is relative by necessity; add a paddock-level yield summary if yield
   should rank paddocks. Clustering per paddock is translation-invariant, so switching a feature
   between absolute and relative does not change its strata — the allocation rule does.
+- **Yield gaps are never zero-filled.** `_fill_yield_gaps()` nearest-fills only within `--yield-fill-m`; cells still missing remain NaN and have `remaining_missing_cells` recorded per paddock. The selftest checks within-radius filling and beyond-radius NaN preservation.
+- **Anchors are coverage, not zone replicates.** `zone_rows` reports `zone_sites` and `anchor_sites` separately; use `zone_sites` for area-stratified zone estimates and report anchors separately unless a weighted joint estimator is defined.
 - **Yield is partial and re-weighted per paddock.** Only paddocks with finite yield on ≥80% of
   their interior get the yield group (weight 0.17). Paddocks without yield re-normalise the
   remaining groups in `paddock_design` instead of receiving a neutral yield vote — with terrain
