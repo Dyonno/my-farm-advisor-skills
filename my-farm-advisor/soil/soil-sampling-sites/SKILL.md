@@ -4,7 +4,7 @@ description: "Select soil sampling sites: zones and absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.25.0"
+  version: "1.25.1"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -33,10 +33,9 @@ Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybr
   [references/design-review-gate.md](references/design-review-gate.md).
 - When the user asks what the zones represent or why sites are placed there, build the per-zone
   profiles and illustrated guide: [references/zone-explanation-guide.md](references/zone-explanation-guide.md).
-  Regenerate the profiles/figures then the HTML from the current `provenance.json`; old generators
-  hardcoded K, the headland erosion width, a soil-inclusive feature list and weight text — read
-  K, `zone_features`, `zone_weights`, `zone_sites`/`anchor_sites` from the run and follow the
-  generator traps in that reference. Heatmap convention for this user: **red = low, blue = high**
+  Use the packaged `scripts/zone_report.py` and `scripts/make_zone_page.py` with
+  `--run-dir/--out-dir/--boundaries` rather than copying Burrandong-path scripts; they derive
+  K, features, weights and site counts from `provenance.json`. Heatmap convention for this user: **red = low, blue = high**
   (`RdYlBu`, not `RdYlBu_r`); update the prose to match.
 - When auditing whether the strata differ in soil properties relative to model error, or fetching
   SLGA 5th/95th percentile layers, follow [references/slga-prediction-intervals.md](references/slga-prediction-intervals.md):
@@ -73,6 +72,21 @@ For this workflow, follow [references/design-review-gate.md](references/design-r
 - You want sampling sites justified by NDVI, barest-earth blue reflectance, soil grids, and
   (if available) yield, repeated identically across paddocks.
 - You want a repeatable stratification map plus provenance for an agronomist or auditor.
+
+
+## Required decisions for a new property (record in provenance/report)
+
+Before running, an agent must explicitly decide and record each of these; none is universal:
+
+1. **Objective / estimand** — covariate-span screen, zone-mean sampling, operational management units, or soil map. The default hybrid design is not automatically any of these; state it before choosing budgets or calling results zone means.
+2. **Farm-to-field scope** — use the Deere farm-filtered field listing (`deere-agent farms`, `fields --farm NAME`/`--farm-id`; Fields API `embed=farms`), verify field IDs, audit any excluded active field spatially, and check newly added fields for harvest operations before/after boundary refresh.
+3. **Boundary source and mask** — current Operations Centre boundaries, single-layer GPKG, previous backup; `--headland-m` (36 m default) and whether a site-centre buffer applies (`--site-buffer-m`, e.g. 20 m for a 20 m plot => 56 m clearance). The headland is the stratum-definition mask; the site buffer is placement-only.
+4. **Sites and allocation** — `--total-sites`, anchors per paddock (`--min-per-paddock`), `--zone-allocation area|equal`, and minimum/desired zone sites per stratum; update the total when the paddock count changes (do not silently short a stratum).
+5. **Exchangeability / stratum count** — `--farm-zones K` and K-selection evidence (elbow vs `audit_k_stability.py` seed/bootstrap ARI); prefer the lower stable K when reproducibility materially improves. K remains a project choice.
+6. **Feature set and weights** — `--weights` group values and feature-level implications; SLGA soil include/exclude after `audit_slga_uncertainty.py` (exclude via `--weights '{"soil":0}'` when prediction intervals swamp stratum differences); property-specific barest `--barest-replace-fields` / `--barest-mask-fields` only after inspection; NDVI tree/pasture caveats and yield coverage/overlap.
+7. **Yield inclusion and preference** — harvest archive/seasons, single-season paddock flags, whether `--prefer-yield-paddocks` is used, and how missing yield is handled (masked k-means, never zero-filled). Check every stratum still reaches target and report per-stratum yield coverage.
+8. **Site placement and field protocol** — `--site-placement centroid|random|spatial_balanced`, `--site-separation-m`, plot radius/composite core count/depth/lab protocol; centroid sites are purposive, not probability replicates.
+9. **Output checks** — selftest and validator, site total = paddocks + zone budget, all paddocks represented, clearance = headland + site buffer, per-stratum counts, yield coverage, zone guide regenerated from current K/features/weights, and caveats stated in the report.
 
 ## Quick start
 
@@ -171,7 +185,7 @@ adaptive spacing and at least `headland_m` from the fence.
   remains a project decision, not a budget formula. `yield_farm` is
   the farm crop-season standardised yield (retains between-paddock level and within-paddock
   pattern); blocks without yield use the other features with weights re-normalised — masked
-  k-means, no imputation (21/40 paddocks, 72% of interior here). Every site is inside the `headland_m` interior; `--site-buffer-m 20` (current canonical) additionally keeps centres ≥ headland + plot = 56 m from the boundary. Without a site buffer, 36 m is only a hard minimum with no edge penalty, so centroid-near sites naturally cluster just inside it (min 39.7 m, 20/90 within 56 m in the 36 m-only run) — a feature of the rules, not a bug. With a site buffer, if a small paddock has no cleared pixel in its dominant stratum, choose any cleared pixel in the paddock (records `constraints_relaxed: dominant_zone`) before relaxing the buffer; silently falling back to a dominant-zone edge pixel makes the 'all sites meet buffer' claim false. Zones may span paddocks. Each site is the pixel nearest its zone
+  k-means, no imputation (yield-bearing paddocks here: 22/41). Every site is inside the `headland_m` interior; `--site-buffer-m 20` (current canonical) additionally keeps centres ≥ headland + plot = 56 m from the boundary. Without a site buffer, 36 m is only a hard minimum with no edge penalty, so centroid-near sites naturally cluster just inside it (min 39.7 m, 20/90 within 56 m in the 36 m-only run) — a feature of the rules, not a bug. With a site buffer, if a small paddock has no cleared pixel in its dominant stratum, choose any cleared pixel in the paddock (records `constraints_relaxed: dominant_zone`) before relaxing the buffer; silently falling back to a dominant-zone edge pixel makes the 'all sites meet buffer' claim false. Zones may span paddocks. Each site is the pixel nearest its zone
   centroid (+ heterogeneity penalty) keeping ≥`--site-separation-m` from every other site.
   `provenance.json` -> `selection.zone_rows`, `zone_features`, `k_method`; `sites.csv` -> `zone_id`
   (1..K). `--design hybrid` keeps the 1-anchor variant; `--design per_paddock` the old design.

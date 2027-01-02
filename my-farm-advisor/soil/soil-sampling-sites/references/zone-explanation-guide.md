@@ -63,13 +63,21 @@ fail when opened standalone). Sections that work for a grower:
 6. How site placement works: zone sites are area-allocated (min 1); positions are near-zone-centroid plus heterogeneity penalty and >= site-separation spacing. Anchors are paddock-coverage sites reported separately (`zone_sites` vs `anchor_sites`) and do not count toward an area-proportional zone sample. Say the points are not random replicates if zone means are the goal. Include the K-selection reason (e.g. K=6 chosen over K=8 for seed stability) and, when soil is excluded, a section with the prediction-interval-vs-stratum-range table explaining that SLGA is ~90 m modelled context, not a zone driver.
 7. Caveats and links (sites.csv, map_zones.png, zones.tif, report.md, zone_profiles.csv)
 
-Keep the generator as two scripts beside the page (profiles/figures; HTML assembly) so a rerun
-regenerates the guide when sites or zones change. When K, site counts, headland or the model
-feature set change, rerun both scripts rather than editing numbers by hand: read K, site totals,
-`zone_sites`/`anchor_sites`, variance/stability, `zone_features` and `zone_weights` from
-`provenance.json` so the page cannot drift from the run. After rebuilding, check the generated
-page for the new K, the model feature list, the weight line and absence of old "30 zones" text;
-run the profiles/figures script before the HTML script and delete stale `images/zone_Z07..`
+Prefer the packaged generic generators rather than copying workspace scripts beside each page:
+
+```bash
+python scripts/zone_report.py --run-dir "$OUT" --out-dir "$RUN/zone_explanation" --boundaries boundaries.gpkg
+python scripts/make_zone_page.py --run-dir "$OUT" --out-dir "$RUN/zone_explanation" \
+  --boundaries boundaries.gpkg --farm "Farm name"
+```
+
+Both scripts derive K, site totals, `zone_sites`/`anchor_sites`, model features, weights,
+headland and site buffer from `provenance.json`; `make_zone_page.py` also picks up
+`zone_stability_summary.json` and `slga_uncertainty_summary.json` when present. Pass
+`--boundaries` so gross area is calculated; the generic page must not require a Burrandong path.
+When K, site counts, headland or the model feature set change, rerun both scripts rather than
+editing numbers by hand. After rebuilding, check the generated page for the new K, model feature
+list, weight line and absence of old hardcoded K/feature text; delete stale `images/zone_Z07..`
 thumbnails when K drops, otherwise old figures remain on disk and can be referenced by mistake.
 If a previous page used a different model (e.g. K=8 with soil), keep it clearly named as an old
 generator and do not leave it as the active `make_page.py`.
