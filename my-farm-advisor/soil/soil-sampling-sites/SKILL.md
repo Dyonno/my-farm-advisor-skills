@@ -17,7 +17,7 @@ Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybr
 
 ## Start here
 
-- For a new property, start with [references/next-farm-runbook.md](references/next-farm-runbook.md): boundary pull/filter/audit, harvest history check, generic model command, packaged zone-guide scripts (`scripts/zone_report.py`, `scripts/make_zone_page.py`) and the K-stability audit (`scripts/audit_k_stability.py`).
+- For a new property, start with [references/next-farm-runbook.md](references/next-farm-runbook.md): boundary pull/filter/audit, harvest history check, generic model command, packaged zone-guide scripts (`scripts/zone_report.py`, `scripts/make_zone_page.py`) and the K-stability audit (`scripts/audit_k_stability.py`, `scripts/audit_slga_uncertainty.py`).
 - Read [GUIDE.md](GUIDE.md) for the method, data sources, and output schema. GUIDE's opening
   paragraph and §6 first weight bullet still quote the legacy per-paddock defaults; this SKILL
   and [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md) are current.

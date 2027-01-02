@@ -59,6 +59,7 @@ python src/soil_sampling_sites.py select \
 ```bash
 # optional K stability audit (writes zone_stability_summary.csv/json beside the run)
 python scripts/audit_k_stability.py --run-dir "$OUT" --boundaries boundaries.gpkg
+python scripts/audit_slga_uncertainty.py --run-dir "$OUT" --boundaries boundaries.gpkg
 
 # zone profiles + figures + self-contained HTML guide
 python scripts/zone_report.py --run-dir "$OUT" --out-dir "$RUN/zone_explanation" \
