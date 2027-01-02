@@ -1901,6 +1901,8 @@ def write_sites(
             "zone_id": int(s.get("zone_id", 0)),
             "role": str(s.get("role", "")),
             "placement_preference": str(s.get("placement_preference", "")),
+            "dominant_zone_id": int(s.get("dominant_zone_id", 0) or 0),
+            "separation_used_m": float(s.get("separation_used_m", 0.0) or 0.0),
         }
         for f, arr in features.items():
             if arr is not None:
@@ -2609,7 +2611,9 @@ def select_hybrid(
                  "yield_farm_in_zones": has_yf,
                  "yield_farm_coverage": round(float(np.isfinite(yf[interior]).mean()), 3) if yf is not None else 0.0,
                  "zone_estimand": "paddock-coverage anchors are separate from the area-allocated zone-stratum sample; use zone_sites for zone estimates and report anchors separately",
-                 "blocks_rejected_no_obs": n_blocks_rejected})
+                 "blocks_rejected_no_obs": n_blocks_rejected,
+                 "unplaced_anchors": info.get("unplaced_anchors", []),
+                 "unplaced_zone_sites": info.get("unplaced_zone_sites", [])})
 
     # ---------------- paddock metadata + anchors in each paddock's dominant zone
     for fid in fids:
@@ -2642,8 +2646,8 @@ def select_hybrid(
         cand = mask_f & (labels_grid == zdom) & site_ok
         relaxed = []
         if not cand.any():
-            # no buffer-cleared pixel in the dominant zone: use any cleared pixel in the paddock first
-            cand = mask_f & site_ok
+            # no buffer-cleared pixel in the dominant zone: use any cleared, assigned pixel in the paddock first
+            cand = mask_f & site_ok & (labels_grid >= 0)
             if cand.any():
                 relaxed.append("dominant_zone")
             else:
@@ -2655,7 +2659,7 @@ def select_hybrid(
         sep = float(args.site_separation_m)
         tree = cKDTree(np.array(picked_xy)) if picked_xy else None
         chosen_rc = None
-        for attempt in range(4):
+        for attempt in range(2):  # bounded: requested spacing or half only
             cur = cand.copy()
             if tree is not None:
                 rr, cc = np.nonzero(cur)
@@ -2669,23 +2673,31 @@ def select_hybrid(
                 r_, c_ = np.unravel_index(int(np.argmin(s_)), s_.shape)
                 chosen_rc = (int(r_), int(c_))
                 if attempt > 0:
-                    relaxed.append("separation")
+                    relaxed.append("separation_half")
                 break
             sep = sep / 2.0
         if chosen_rc is None:
+            info.setdefault("unplaced_anchors", []).append(field_names[fid - 1])
             continue
         r_, c_ = chosen_rc
+        actual_zone = int(labels_grid[r_, c_])
+        if actual_zone < 0:
+            info.setdefault("unplaced_anchors", []).append(field_names[fid - 1])
+            continue
+        if actual_zone != zdom and "dominant_zone" not in relaxed:
+            relaxed.append("dominant_zone")
         x, y = grid.xy(r_, c_)
         all_chosen.append({
             "row": r_, "col": c_, "x": x, "y": y, "cluster": 0,
-            "share_pct": round(float(counts[zdom]) / max(1, npx) * 100.0, 1),
+            "share_pct": round(float(counts[actual_zone]) / max(1, npx) * 100.0, 1),
             "field_index": fid, "field": field_names[fid - 1],
             "score": float(score_grid_base[r_, c_]), "constraints_relaxed": relaxed,
-            "anchor": True, "zone_id": zdom + 1, "role": "anchor",
+            "anchor": True, "zone_id": actual_zone + 1, "dominant_zone_id": zdom + 1, "role": "anchor",
+            "separation_used_m": round(float(sep), 1),
         })
         pad_meta[fid]["n_sites"] = 1
         picked_xy.append((x, y))
-        seps.append(float(args.site_separation_m))
+        seps.append(float(sep))
 
     n_anchor = len(all_chosen)
     E = max(0, total - n_anchor)
@@ -2746,10 +2758,12 @@ def select_hybrid(
                     cand_opts.append((cand_base, "fallback" if prefer_yield else placement_mode))
                     chosen_rc = None
                     chosen_pref = cand_opts[-1][1]
+                    chosen_relaxed = []
+                    chosen_sep = float(args.site_separation_m)
                     for cand_, pref_ in cand_opts:
                         sep = float(args.site_separation_m)
                         tree = cKDTree(np.array(picked_xy)) if picked_xy else None
-                        for attempt in range(3):
+                        for attempt in range(2):  # requested spacing or half only
                             cur = cand_.copy()
                             if tree is not None:
                                 rr, cc = np.nonzero(cur)
@@ -2781,11 +2795,14 @@ def select_hybrid(
                                     r_, c_ = np.unravel_index(int(np.argmin(s_)), s_.shape)
                                 chosen_rc = (int(r_), int(c_))
                                 chosen_pref = pref_
+                                chosen_sep = float(sep)
+                                chosen_relaxed = ["separation_half"] if attempt > 0 else []
                                 break
                             sep = sep / 2.0
                         if chosen_rc is not None:
                             break
                     if chosen_rc is None:
+                        info.setdefault("unplaced_zone_sites", []).append({"zone": z + 1})
                         break
                     r_, c_ = chosen_rc
                     x, y = grid.xy(r_, c_)
@@ -2796,7 +2813,8 @@ def select_hybrid(
                         "row": r_, "col": c_, "x": x, "y": y, "cluster": 0,
                         "share_pct": round(share, 1), "field_index": fid,
                         "field": field_names[fid - 1] if 1 <= fid <= len(field_names) else "outside",
-                        "score": float(sc[r_, c_]), "constraints_relaxed": [],
+                        "score": float(sc[r_, c_]), "constraints_relaxed": chosen_relaxed,
+                        "separation_used_m": round(float(chosen_sep), 1),
                         "anchor": False, "zone_id": z + 1, "role": "zone",
                         "placement": str(getattr(args, "site_placement", "centroid")),
                         "placement_preference": chosen_pref,
@@ -3234,6 +3252,8 @@ def run(args: argparse.Namespace) -> int:
             "prefer_yield_paddocks": bool(getattr(args, "prefer_yield_paddocks", False)),
             "zone_estimand": hybrid_info.get("zone_estimand"),
             "blocks_rejected_no_obs": hybrid_info.get("blocks_rejected_no_obs", 0),
+            "unplaced_anchors": hybrid_info.get("unplaced_anchors", []),
+            "unplaced_zone_sites": hybrid_info.get("unplaced_zone_sites", []),
             "site_separation_m_cap": args.site_separation_m,
             "zone_rows": zone_rows,
             "strata_res_m": args.strata_res_m,
