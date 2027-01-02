@@ -2405,8 +2405,9 @@ def kmeans_masked(X: np.ndarray, obs: np.ndarray, w: np.ndarray, k: int, *,
     w = np.asarray(w, dtype="float64")
     w = w / (w.sum() or 1.0)
     n, F = X.shape
-    if np.any(~np.any(obs, axis=1)):
-        raise ValueError("kmeans_masked received block(s) with no observed features; filter/reject them before clustering")
+    positive_observed = np.any(np.asarray(obs, dtype=bool) & (np.asarray(w, dtype=float) > 0)[None, :], axis=1)
+    if np.any(~positive_observed):
+        raise ValueError("kmeans_masked received block(s) with no observed features of positive effective weight; filter/reject them before clustering")
     colmean = np.zeros(F)
     for j in range(F):
         m = obs[:, j]
@@ -2577,7 +2578,7 @@ def select_hybrid(
         Xb[:, j] = sums / np.maximum(cnt, 1)
         obs[:, j] = (cnt / np.maximum(tot_b, 1)) >= 0.8
 
-    valid_blocks = np.any(obs, axis=1)
+    valid_blocks = np.any(obs & (zone_w_arr > 0)[None, :], axis=1)
     n_blocks_rejected = int((~valid_blocks).sum())
     if not valid_blocks.any():
         raise SystemExit("no 40 m blocks have observed zone features after masking")
@@ -3383,6 +3384,12 @@ def selftest() -> int:
         pass
     else:
         raise AssertionError("kmeans_masked accepted a block with no observed features")
+    try:
+        kmeans_masked(np.array([[1.0, 2.0], [3.0, 4.0]]), np.array([[True, False], [True, True]]), np.array([0.0, 1.0]), 2)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("kmeans_masked accepted a block observed only on a zero-weight feature")
     # hybrid farm-wide design regression: anchors, equal zone allocation, actual-zone labels, spacing fields
     g2 = gpd.GeoDataFrame(
         {"field": ["test_a", "test_b"], "farm": ["selftest", "selftest"],
