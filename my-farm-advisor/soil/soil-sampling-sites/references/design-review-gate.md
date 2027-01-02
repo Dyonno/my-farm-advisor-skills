@@ -11,7 +11,7 @@ The book distinguishes three designs that demand different evidence (guide §5; 
 
 | Objective | What it needs |
 |---|---|
-| **Covariate-span screen** — spread candidate sites over the layer distributions | One or a few sites per stratum. Default `--design hybrid`: 90 sites = one anchor per paddock (dominant zone) + the remainder across the current 6 farm-wide absolute strata (K=6 no-soil; 50 zone sites + 40 anchors, 6–21 per stratum including anchors); all 40 paddocks covered. `--design zones` drops the anchors and some small paddocks get none; the legacy `--design per_paddock` uses one site per paddock stratum (`k = n_sites`). |
+| **Covariate-span screen** — spread candidate sites over the layer distributions | One or a few sites per stratum. Default `--design hybrid`: current canonical 59 sites = one anchor per in-scope paddock (41 anchors, dominant zone) + 18 zone sites across 6 farm-wide absolute strata (K=6 no-soil; 3 zone sites per stratum; 6–13 total sites per stratum including anchors); all 41 paddocks covered. `--design zones` drops the anchors and some small paddocks get none; the legacy `--design per_paddock` uses one site per paddock stratum (`k = n_sites`). |
 | **Zone mean estimate** — "what is the average pH/clay/OC in this zone" | 2–5 contiguous zones per paddock, **repeat samples within each zone**, allocated by zone area. Bramley's 150 ha example used 15 samples = 5 in each of 3 zones (p. 57); a 10-sample paddock gives ~4 samples to a zone occupying 40% of the area (p. 57). |
 | **Continuous property map** — interpolation/kriging | 150 ha needs ≥100–150 samples, preferably more (p. 57); ~100 is the minimum for a usable variogram (p. 56). The current 1 site per ~22 ha is ~15–20× sparser; never interpolate these sites into a map. |
 
@@ -19,12 +19,12 @@ Benchmarks: Filippi's commercial dryland farms sampled 1 per 80–100 ha (p. 61)
 
 ## 1a. Cost versus efficacy and variable-rate readiness
 
-When comparing a proposed total (for example 90 sites versus a smaller first round), calculate density over both gross farm area and the actual eligible interior, but do not use density alone to claim adequacy. First distinguish:
+When comparing a proposed total (for example the current 59 sites versus a smaller first round), calculate density over both gross farm area and the actual eligible interior, but do not use density alone to claim adequacy. First distinguish:
 
 - **Model/strata validation:** a targeted pilot can test whether measured analytes differ between selected strata; use at least 3 independent composite locations per selected stratum as a modest screening floor, preferably more where within-stratum variability is expected. This does not establish farm-wide unbiased means.
-- **Paddock coverage:** one anchor per paddock guarantees a result in each paddock but is purposive and does not count as a probability-based replicate for a stratum mean. Keep this budget separate from stratum-validation sites unless an explicit joint estimator is defined.
+- **Paddock coverage:** an anchor per in-scope paddock guarantees a result in each in-scope paddock but is purposive and does not count as a probability-based replicate for a stratum mean. Keep this budget separate from stratum-validation sites unless an explicit joint estimator is defined.
 - **Variable-rate fertilizer/liming:** the current covariate strata and a small validation pilot do not by themselves support rates. Specify target analytes, lab methods, depths, recommendation equations, treatment/application units, machinery resolution, nutrient/lime economics, and how prescriptions will be validated. Topsoil pH alone is not a lime requirement; include the locally appropriate lime-requirement test and relevant subsoil sampling where acidity depth is a concern. Fertilizer prescriptions need the relevant nutrient package and agronomic interpretation, not only the model features.
-- **Cost comparison:** quote actual composite lab packages and travel/logistics, then compare staged designs (e.g., pilot first, expand only if between-stratum contrasts exceed within-stratum spread) against one full campaign. State what decision each added sample could change. A suggested count such as 40 anchors + 3 samples in each of 6 classes (=58 total) is only a candidate staging scenario, not a validated sufficient sample size; it is still purposive unless locations have a probability-based design and is not enough to promise variable-rate readiness.
+- **Cost comparison:** quote actual composite lab packages and travel/logistics, then compare staged designs (e.g., pilot first, expand only if between-stratum contrasts exceed within-stratum spread) against one full campaign. State what decision each added sample could change. The current 41 anchors + 3 zone sites in each of 6 classes (=59 total) is itself only a candidate staging scenario, not a validated sufficient sample size; it is still purposive unless locations have a probability-based design and is not enough to promise variable-rate readiness.
 
 Do not state that 90 is cost-effective or excessive without the grower's budget, lab pricing, target property/precision, and intended management-unit resolution. Recommend an adaptive pilot when those inputs are unknown: sample contrasted strata, examine within/between spread and lab uncertainty, then decide whether to expand, merge/split strata, or abandon model-driven zones.
 
@@ -85,8 +85,7 @@ Do not state that 90 is cost-effective or excessive without the grower's budget,
   leaves the per-paddock strata unchanged. The site count is set by the allocation rule, so
   challenge the rule (fixed farm budget vs per-paddock k + area floor), not the centring.
 - Do not let the total lab budget emerge from `sum(k)`: state a total, then allocate. The
-  default is hybrid: one anchor per paddock (dominant zone) plus farm-wide absolute strata at
-  the current K=6 no-soil model; `--design zones` drops the anchors and lets per-paddock counts fall to zero.
+  default is hybrid: `--min-per-paddock` anchors per in-scope paddock (dominant zone) plus farm-wide absolute strata at the current K=6 no-soil model; `--design zones` drops the anchors and lets per-paddock counts fall to zero.
 
 ## 4b. Choosing farm-wide zone count statistically
 

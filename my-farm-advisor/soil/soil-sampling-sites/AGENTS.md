@@ -21,7 +21,7 @@ Read `GUIDE.md` first. For routing context read `../INDEX.md`, `../soil-routing.
 
 - Offline algorithm check: `python src/soil_sampling_sites.py selftest` (no network; synthetic
   fixture must return k=3 and three interior sites).
-- Repo validator: `./scripts/validate.sh` from the repository root after structural changes.
+- Repo checks: run the skill `selftest`; in a destination repo also run its tests (`python tests/test_skills.py` for metadata/links and `pytest -q tests/test_soil_sampling.py` for the workflow, for `agent-skills`).
 - Live smoke: run `select` into a directory **outside** the repo (runtime outputs are not
   committed). Keep caches under the output directory.
 

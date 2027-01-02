@@ -6,7 +6,7 @@ scripts. All paths below are placeholders (`RUN=/path/to/run/<farm>`, `OUT=$RUN/
 ## 0. Decisions to make first
 
 Record these before running; see SKILL.md "Required decisions for a new property":
-objective/estimand; farm-to-field scope from `deere-agent fields --farm NAME` plus excluded-field audit; headland and site buffer; total sites / anchors / equal-vs-area allocation; K and stability evidence; weights and whether SLGA soil is excluded (run `audit_slga_uncertainty.py`); property-specific barest replace/mask fields; yield archive/seasons, `prefer-yield-paddocks` and missing-yield handling; site placement/separation and lab depth/composite protocol. Do not copy Burrandong's K=6/no-soil/59-site choices without checking them on the new property. The canonical Burrandong total is 59 = 41 in-scope paddock anchors + 18 zone sites (3 per stratum); pass `--min-zone-sites 3` only when that per-stratum minimum is mandatory (the equal allocation already produces 3 each). `--total-sites` is a hard upper limit and infeasible budgets fail before placement.
+objective/estimand; farm-to-field scope from `deere-agent fields --farm NAME` plus excluded-field audit; headland and site buffer; total sites / anchors per paddock / min-zone-sites / equal-vs-area allocation; K and stability evidence; weights and whether SLGA soil is excluded (run `audit_slga_uncertainty.py`); property-specific barest replace/mask fields; yield archive/seasons, `prefer-yield-paddocks` and missing-yield handling; site placement/separation and lab depth/composite protocol. Do not copy Burrandong's K=6/no-soil/59-site choices without checking them on the new property. The canonical Burrandong total is 59 = 41 in-scope paddock anchors + 18 zone sites (3 per stratum); pass `--min-zone-sites 3` only when that per-stratum minimum is mandatory (the equal allocation already produces 3 each). `--total-sites` is a hard upper limit and infeasible budgets fail before placement.
 
 ## 1. Boundaries first
 
@@ -62,8 +62,12 @@ python src/soil_sampling_sites.py select \
   stable K when reproducibility improves materially, and keep K fixed during weight comparisons.
 - Use `--reuse-features` only when boundaries/masks have not changed; a boundary or headland change
   requires a full rebuild.
-- `--total-sites`: one paddock anchor per paddock plus the zone-site budget (3 per stratum for
-  the six-stratum design). Update it when the paddock count changes.
+- `--total-sites` is a hard upper limit (never silently exceeded). Minimum required budget =
+  in-scope paddocks × `--min-per-paddock` (default 1; multiple anchors per paddock supported) +
+  strata × `--min-zone-sites` (default 0; set explicitly when a per-stratum minimum is mandatory).
+  Infeasible budgets fail before placement with the required total and shortfall. Update the total
+  when the paddock count changes; verify requested vs achieved counts and any spatial shortfall in
+  `provenance.json -> selection.budget` and `report.md`.
 - Barest replacement/masking fields are property-specific; commit only fields with known
   non-soil/canopy contamination after inspection.
 - `--prefer-yield-paddocks` is a placement preference; check every stratum still reaches its target
@@ -95,19 +99,24 @@ When adding this skill to another skills checkout (for example `agent-skills`):
 
 1. Copy the whole skill directory into that repo's skills directory (for `agent-skills`, `.agents/skills/soil-sampling-sites/`), excluding `__pycache__`. Keep `src/`, `scripts/`, `references/`, `SKILL.md`, `GUIDE.md` and `AGENTS.md` together.
 2. Bundle any files the skill links to outside its own directory (for example `soil-routing.md`, the australia-soil and soilgrids provider guides, and `field-boundary-sources.md`) into the skill's own `references/` and rewrite the relative links. Do not leave links pointing at sibling skill directories that are absent from the destination repo.
-3. Bundle the **executable provider modules** the model imports, not just their guides: copy `australia-soil/src/australia_soil.py` to `providers/australia-soil/src/` and `soilgrids-global/src/soilgrids_global.py` to `providers/soilgrids-global/src/` inside the skill. `_soil_module_path()` must check the sibling repo path first and then `here.parents[1] / "providers" / subdir / "src"`; otherwise the destination skill passes link checks but default soil fetching raises `ImportError` in a fresh checkout. Verify both provider modules resolve and import from the copied tree.
+3. **Integrate, do not duplicate, the SLGA provider when the destination already has the Australian soil-data workflow.** `_repo_soil_provider()` prefers `farm_workflows.soil` (the implementation behind `australian-soil-data`; it exposes `PRODUCTS`, `source()` and `clip_bbox()`) and only falls back to a sibling `australia-soil` module. In a destination without that workflow, bundle only the SoilGrids fallback (`providers/soilgrids-global/src/soilgrids_global.py`) if no sibling module exists, and verify provider imports from a fresh checkout; never add bare sibling directories under `.agents/skills/` (discovery tests treat every directory there as a skill).
 4. Do not create bare sibling directories under a skills directory such as `.agents/skills/` for supporting material: repo skill-discovery tests treat every directory there as a skill and require every such directory to have a registered `SKILL.md`. Put support files inside the skill's `references/` and `providers/` instead.
 5. Register the skill in the destination repo's index files (for `agent-skills`: `AGENTS.md` and `README.md`) with the exact relative path to `SKILL.md`.
-6. Run the destination repo's skill/link validator (`python tests/test_skills.py` in `agent-skills`, using an environment with PyYAML), and run the copied skill's `selftest` plus an explicit import check for both bundled provider modules. Fix any broken local links or missing provider modules before committing.
+6. Run the destination repo's skill/link validator (`python tests/test_skills.py` in `agent-skills`, using an environment with PyYAML), and run the copied skill's `selftest` plus an explicit import check for both bundled provider modules. Also ensure the destination `requirements-skills.txt` lists the skill runtime dependencies (pandas, geopandas, scikit-learn, matplotlib plus rasterio/scipy/requests) and run the destination workflow test (for `agent-skills`, `pytest -q tests/test_soil_sampling.py`), not only the metadata/link validator. Fix any broken local links or missing provider modules before committing.
 7. Keep the destination copy in sync with later skill edits by copying the skill directory again after changes; do not maintain two independently edited copies.
 
 ## 5. Verify before calling it finished
 
-- `selftest` and `./scripts/validate.sh` pass.
+- `selftest` passes; in a destination repo also run its tests (`python tests/test_skills.py` for
+  metadata/links and `pytest -q tests/test_soil_sampling.py` for the workflow; for `agent-skills`)
+  and install from its `requirements-skills.txt`.
 - Boundaries: correct farms/fields, one GPKG layer, current export date, prior backup saved.
-- Sites: expected total = paddock count + zone budget; every paddock has an anchor; min boundary
-  clearance = `headland_m + site_buffer_m`; per-stratum counts reach target; site spacing meets
-  `--site-separation-m`.
+- Sites: achieved total ≤ `--total-sites`; requested vs achieved anchors and per-stratum zone
+  sites match the budget (use `--min-per-paddock` and `--min-zone-sites` for mandatory minimums);
+  any spatial shortfall is explicit in `selection.budget`, `zone_rows` and `report.md` rather than
+  silently relaxing mandatory requirements; min boundary clearance = `headland_m + site_buffer_m`;
+  site spacing meets `--site-separation-m` or records the bounded relaxation in
+  `separation_used_m`/`constraints_relaxed`.
 - Yield: every included field with harvest data contributes; newly added boundaries were checked
   for Operations Centre harvest; `yield_farm` coverage and `remaining_missing_cells` look sane.
 - Zone guide: matches current K, feature list, weights and site totals; old zone thumbnails removed.

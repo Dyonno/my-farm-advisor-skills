@@ -750,7 +750,34 @@ def fetch_s2_bare_blue(
 # Soil (SLGA/ASF for AU, SoilGrids fallback)
 # --------------------------------------------------------------------------- #
 def _soil_module_path(subdir: str) -> Path:
-    return Path(__file__).resolve().parents[2] / subdir / "src"
+    """Locate a fallback soil provider module: sibling tree first, then bundled skill copy."""
+    here = Path(__file__).resolve()
+    module = subdir.replace("-", "_") + ".py"
+    candidates = [
+        here.parents[2] / subdir / "src",
+        here.parents[1] / "providers" / subdir / "src",
+    ]
+    for base in candidates:
+        if (base / module).exists():
+            return base
+    return candidates[-1]
+
+
+def _repo_soil_provider():
+    """Use the repository's Australian soil-data workflow (farm_workflows.soil) when present."""
+    here = Path(__file__).resolve()
+    for root in (here.parents[4], here.parents[2]):
+        if (root / "farm_workflows" / "soil.py").exists():
+            if str(root) not in sys.path:
+                sys.path.insert(0, str(root))
+            import farm_workflows.soil as fws
+            return fws
+    return None
+
+
+SLGA_TO_REPO_SOIL = {"CLAY": "clay", "SAND": "sand", "CARBON": "carbon",
+                     "PHCALCIUMCHLORIDE": "ph_cacl2", "CEC": "cec"}
+SLGA_DEPTH_TO_REPO = {"0-5cm": "0-5", "5-15cm": "5-15"}
 
 
 def fetch_slga(
@@ -761,10 +788,18 @@ def fetch_slga(
     log_fn=log,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """SLGA/ASF 0-5 and 5-15 cm slabs, depth-weighted to 0-10 cm."""
-    import requests  # noqa: F401  (used by australia_soil)
-
-    sys.path.insert(0, str(_soil_module_path("australia-soil")))
-    import australia_soil as aus
+    provider = _repo_soil_provider()
+    aus = None
+    if provider is None:
+        import requests  # noqa: F401  (used by australia_soil)
+        _aus_path = _soil_module_path("australia-soil")
+        if not (_aus_path / "australia_soil.py").exists():
+            raise RuntimeError(
+                "SLGA provider unavailable: install the Australian soil-data workflow "
+                "(farm_workflows.soil) or the sibling australia-soil module."
+            )
+        sys.path.insert(0, str(_aus_path))
+        import australia_soil as aus
 
     out_dir = cache_dir / "slga"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -777,7 +812,12 @@ def fetch_slga(
             tif = out_dir / f"{prop}_{depth}.tif"
             prov_json = out_dir / f"{prop}_{depth}.json"
             if not tif.exists():
-                prov = aus.clip_field(bbox_wgs84, tif, prop=prop, depth=depth, source="dap")
+                if provider is not None:
+                    prov = provider.clip_bbox(
+                        bbox_wgs84, tif, SLGA_TO_REPO_SOIL[prop], SLGA_DEPTH_TO_REPO[depth]
+                    )
+                else:
+                    prov = aus.clip_field(bbox_wgs84, tif, prop=prop, depth=depth, source="dap")
                 prov_json.write_text(json.dumps(prov, indent=1, default=str))
                 log_fn(f"  SLGA clip {prop} {depth} ok ({tif.stat().st_size} bytes)")
             else:
@@ -2815,7 +2855,7 @@ def select_hybrid(
                 mf = interior & (interior_idx == fid_)
                 if mf.any() and float(np.isfinite(yfarr[mf]).mean()) >= 0.5:
                     yield_ok[mf] = True
-    if E > 0:
+    if E >= 0:  # always emit zone_rows for every stratum, even when no zone extras are requested
         allocation_mode = str(getattr(args, "zone_allocation", "area"))
         if allocation_mode == "equal":
             base = E // K
@@ -3080,7 +3120,42 @@ def run(args: argparse.Namespace) -> int:
             features[k] = z[k]
         meta_path = out_dir / "features_meta.json"
         if meta_path.exists():
-            meta.update(json.loads(meta_path.read_text()))
+            cached_meta = json.loads(meta_path.read_text())
+            cached_params = cached_meta.get("params") or {}
+            protected = {"generated", "farm", "boundaries", "country", "params"}
+            geom_keys = ("res_m", "headland_m", "plot_radius_m", "min_area_ha")
+            mismatches = []
+            for key in geom_keys:
+                if key in cached_params and key in meta["params"]:
+                    old_v, new_v = cached_params.get(key), meta["params"].get(key)
+                    if isinstance(old_v, (int, float)) and isinstance(new_v, (int, float)):
+                        if abs(float(old_v) - float(new_v)) > 1e-9:
+                            mismatches.append(f"{key}: cached {old_v} vs current {new_v}")
+                    elif old_v != new_v:
+                        mismatches.append(f"{key}: cached {old_v} vs current {new_v}")
+            if mismatches:
+                raise SystemExit(
+                    "--reuse-features refused: cached feature geometry does not match the current run ("
+                    + "; ".join(mismatches)
+                    + "). Rerun without --reuse-features."
+                )
+            for k, v in cached_meta.items():
+                if k not in protected:
+                    meta[k] = v
+            meta["feature_cache"] = {
+                "used": True,
+                "source": str(meta_path),
+                "cached_generated": cached_meta.get("generated"),
+                "cached_params": cached_params,
+                "params_preserved_from_current_run": True,
+            }
+            # Validate cached feature arrays against the current run grid
+            for fk, fv in features.items():
+                if getattr(fv, "shape", None) != grid.shape():
+                    raise SystemExit(
+                        f"--reuse-features refused: cached feature {fk} shape {getattr(fv, 'shape', None)} "
+                        f"does not match current grid {grid.shape()}. Rerun without --reuse-features."
+                    )
         if args.skip_yield:
             features.pop("yield", None)
             features.pop("yield_farm", None)

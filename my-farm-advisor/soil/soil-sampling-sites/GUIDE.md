@@ -163,29 +163,40 @@ records sources, coverage, the alignment offset and per-paddock stats.
 
 ### 6b. Hybrid farm-wide zone design (default)
 
-`--design hybrid` (default) gives every paddock one anchor site and allocates the rest of a fixed
-farm budget across farm-wide zones (all input pixels and sites are restricted to paddock
-interiors; interior erosion is `--headland-m` default 36 m only (plot radius 20 m is not added)):
+`--design hybrid` gives every in-scope paddock `--min-per-paddock` anchors (default 1; multiple
+anchors supported) and allocates the rest of the hard `--total-sites` budget across farm-wide zones
+(all input pixels and sites are restricted to paddock interiors; interior erosion is `--headland-m`
+default 36 m only; plot radius 20 m is not added):
 
-- `--total-sites` (default 90) = `--min-per-paddock` anchors (1 per paddock, placed in the paddock's dominant zone nearest that zone's centroid) plus the remainder
-  allocated across K zones, at least one zone site per zone and the remainder by zone area;
-  anchors get their zone id but are reported separately from the area-allocated zone-stratum sample (`zone_rows`: `zone_sites`, `anchor_sites`; use `zone_sites` for zone estimates). K is chosen by an inertia elbow (max distance to chord, Kneedle-style)
-  over masked k-means fits k=2..24 unless `--farm-zones` is set (here K=8, 52% weighted variance
-  explained; 5-21 sites per zone including anchors). Diagnostics are stored in `selection.k_diagnostics`; this
-  replaces the old round(total/3) rule;
-- farm-wide zones: **masked k-means** on 40 m block means over the whole interior using NDVI,
-  barest-earth, soil, elevation, slope and **`yield_farm`** (farm crop-season standardised yield,
-  averaged over seasons: between + within paddock). Blocks without yield are assigned using the
-  other features with weights re-normalised (no imputation; yield covers 21/40 paddocks, 70% of
-  interior). K chosen by inertia elbow over k=2..24 (`--farm-zones` overrides);
-- extras apportioned by zone area (largest remainder), with at least one per zone when extras
-  allow (here 50 extras over 8 zones → 3–9 extras per zone, plus 40 anchors);
-- within a zone the default extra site is the pixel nearest the zone centroid (± local heterogeneity penalty); `--site-placement random` uses a seeded random feasible pixel and `--site-placement spatial_balanced` uses a seeded Halton/BAS-style candidate order; both record `placement`, `candidate_pixels` and approximate inclusion probability,
-  keeping ≥ `--site-separation-m` from every selected site (halved then ignored if needed);
-- per-paddock site counts are at least 1 (anchors) and otherwise an outcome; `sites.csv` records
-  `zone_id` (1..K) and `role` (anchor/zone). `provenance.json` -> `selection.zone_rows` with
-  `target_sites`, `picked_sites` (zone extras) and `total_sites`. `--design zones` drops the
-  anchors; `--design per_paddock` restores the earlier k-per-paddock behaviour.
+- `--total-sites` (default 90) is a hard upper limit. Requested anchors = in-scope paddocks ×
+  `--min-per-paddock`; remaining budget = total − requested anchors and is allocated across K zones
+  by `--zone-allocation area|equal`, with an optional mandatory `--min-zone-sites` floor per stratum
+  (default 0). The minimum feasible budget is anchors + strata × `--min-zone-sites`; infeasible
+  budgets fail before placement with the required total and shortfall. The current Burrandong
+  canonical run is 59 sites = 41 in-scope paddock anchors + 18 zone sites (3 per stratum at K=6
+  no-soil; equal allocation).
+- Anchors are placed in each paddock's dominant zone nearest that zone's centroid; they are
+  reported separately from the zone-stratum sample (`zone_rows`: `zone_sites`, `anchor_sites`; use
+  `zone_sites` for zone estimates). If a buffer/clearance fallback puts an anchor in another
+  stratum, `zone_id` is the actual stratum, `dominant_zone_id` is the intended stratum, and
+  `constraints_relaxed` records `dominant_zone`.
+- Farm-wide zones: **masked k-means** on 40 m block means over the whole interior using NDVI,
+  barest-earth, soil, elevation, slope and **`yield_farm`** when included; blocks with no observed
+  feature of positive weight are rejected before clustering (pixels stay `-1`). K defaults to an
+  inertia elbow over k=2..24 (`--farm-zones` overrides); the auto elbow picked K=8 here, but the
+  seed/bootstrap stability audit selected **K=6** (seed median ARI 0.998 vs 0.919 at K=8), which is
+  the current canonical run.
+- Extra sites are allocated by area or equally across zones with the optional `--min-zone-sites`
+  floor; within a zone the default site is the pixel nearest the zone centroid (± local
+  heterogeneity penalty). `--site-placement random` and `spatial_balanced` are seeded alternatives
+  and record `placement`, `candidate_pixels` and approximate inclusion probability. Spacing tries
+  the requested `--site-separation-m` or half only; every site records `separation_used_m` and
+  `constraints_relaxed` (`separation_half` if relaxed). Requested versus achieved anchors, stratum
+  counts, total sites and any spatial shortfalls are recorded in `selection.budget`,
+  `zone_rows[].shortfall_sites` and `report.md`; shortfalls are never silently treated as met.
+- `sites.csv` records `zone_id` (1..K; actual stratum), `dominant_zone_id` for anchors, `role`
+  (`anchor`/`zone`), `separation_used_m` and `constraints_relaxed`. `--design zones` drops anchors;
+  `--design per_paddock` is the legacy per-paddock design.
 
 ### 6b-2. Validating SLGA layers against existing soil tests
 
@@ -284,7 +295,7 @@ n_sites_in_paddock, site_in_paddock, stratum_share_pct, plot_radius_m, dist_to_b
 constraints_relaxed, lon, lat` plus one column per feature (`ndvi_median`, `ndvi_p10`, `ndvi_p90`,
 `ndvi_cv`, `barest_blue`, `bare_bsi`, `clay`, `sand`, `soc`, `ph`, `cec`, and `yield` when
 supplied). `stratum_share_pct` is the share of that paddock's interior in the site's stratum.
-`zone_id` is present for hybrid runs (0 = paddock anchor; >0 = farm-wide zone).
+`zone_id` is 1..K for every site (the actual strata label; anchors included); `dominant_zone_id` records the anchor's intended dominant stratum, and `role` is `anchor` or `zone`.
 `elev_abs` and `slope_pct` are absolute and complete (CopDEM fill where harvest data is absent).
 When `--yield-dir` is used the `yield` column is the multi-year within-paddock relative index
 (z units) and `yield_farm` is the farm-relative index used in zones; when `--yield-file` is used
@@ -314,10 +325,12 @@ parameters.
 8. With harvest elevation: `terrain.paddocks_with_terrain` is 40/40 with CopDEM fill (21 harvest,
    19 filled); `terrain.copernicus_fill.offset_m_applied` is ~+5.4 m; every site has finite
    `elev_abs`/`slope_pct`. Spot-check one paddock's DEM against Copernicus GLO-30 (r > 0.99).
-9. Zone/hybrid runs: `selection.mode=zones|hybrid`, `selection.zone_rows` sums to total sites,
-   every zone has ≥1 site, `sites.csv` has `zone_id`, total sites equal `--total-sites` (90 here),
-   `selection.k_diagnostics` shows the K sweep, and terrain/yield features plus weights are listed
-   in `selection.zone_features` / `zone_weights`.
+9. Zone/hybrid runs: `selection.mode=zones|hybrid`, achieved total sites ≤ `--total-sites`, requested
+   versus achieved anchors/zone sites and any spatial shortfalls are in `selection.budget` and
+   `zone_rows`, `sites.csv` has `zone_id` (actual stratum), `selection.k_diagnostics` shows the K
+   sweep, and terrain/yield features plus weights are listed in `selection.zone_features` /
+   `zone_weights`. Do not assume every zone has a site unless `--min-zone-sites` requires it and the
+   placement met it.
 
 ## Gotchas learned in development
 
@@ -353,7 +366,7 @@ parameters.
   sets both barest layers missing in named paddocks with no substitute when even the recent composite
   still shows canopy (e.g. tree plantation). Masked k-means and `paddock_design` re-normalise over the
   remaining features (Lost Trees therefore uses NDVI/soil/terrain only).
-- **Zones include farm-relative yield where present** — `yield_farm` (21/40 paddocks, 72% of interior)
+- **Zones include farm-relative yield where present** — `yield_farm` (22/41 paddocks; current canonical coverage recorded in provenance)
   enters masked k-means; blocks without yield use the other features with weights re-normalised, no
   imputation. The within-paddock `yield` index still weights site scoring only. Do not use raw yield
   in zones or compare yield levels across paddocks from it.
@@ -392,7 +405,7 @@ Typical WA wheatbelt farm (~2,000 ha, 40 paddocks) at 10 m:
 
 - `src/soil_sampling_sites.py` — the CLI/module (fetch, design, per-paddock selection, outputs, selftest).
 - `examples/README.md` — example invocation and expected artifacts.
-- `../../scripts/validate.sh` — repo validator.
+- Validation — run `selftest` and the destination repo tests (for `agent-skills`: `python tests/test_skills.py` and `pytest -q tests/test_soil_sampling.py`).
 
 
 ## Greater Burrandong current decision (2027-01-02)
@@ -405,9 +418,9 @@ The five SLGA soil attributes are excluded from the zonal model (`--weights '{"s
 `--site-buffer-m 20` (Greater Burrandong current setting) constrains site centres to headland + plot radius = 56 m from the paddock boundary while keeping the stratum-definition interior at 36 m. This is a site-placement constraint only, not a change to zone features/areas.
 
 
-## Current build (58 sites)
+## Current build (59 sites)
 
-Canonical Greater Burrandong run: `--total-sites 58 --farm-zones 6 --weights '{"soil":0}' --zone-allocation equal --site-buffer-m 20`, giving 40 paddock anchors + 3 zone sites per stratum (18 zone sites), 40 paddocks, 56 m centre clearance. `--zone-allocation equal` splits the extra-site budget as evenly as possible across strata instead of area-proportional allocation.
+Canonical Greater Burrandong run: `--total-sites 59 --farm-zones 6 --weights '{"soil":0}' --zone-allocation equal --site-buffer-m 20 --prefer-yield-paddocks`, giving 41 in-scope paddock anchors + 3 zone sites per stratum (18 zone sites), 41 paddocks, 56 m centre clearance. `--zone-allocation equal` splits the extra-site budget as evenly as possible across strata; pass `--min-zone-sites 3` if that per-stratum minimum is mandatory. Prior runs and historical 58-site settings are superseded; do not copy the old total without recomputing the budget.
 
 
 ## Yield-paddock preference

@@ -75,10 +75,16 @@ def main() -> None:
         Xb[:, j] = sums / np.maximum(cnt, 1)
         obs[:, j] = (cnt / np.maximum(tot, 1)) >= 0.8
     base_lab = zones[rows_all, cols_all]
-    K = int(A.k or prov.get("farm_zones", 8))
-    counts_base = np.zeros((nb, K), dtype=np.int32)
-    valid_base = (base_lab >= 0) & (base_lab < K)
-    np.add.at(counts_base, (inv[valid_base], base_lab[valid_base]), 1)
+    # Keep the original saved zone labels intact; never truncate them to a tested alternative K.
+    original_K = int(zones.max()) + 1 if zones.size and int(zones.max()) >= 0 else int(prov.get("farm_zones", 2))
+    K = int(A.k or original_K)
+    if K < 2:
+        raise SystemExit("--k must be >= 2")
+    counts_base = np.zeros((nb, original_K), dtype=np.int32)
+    valid_base = (base_lab >= 0) & (base_lab < original_K)
+    if not valid_base.all():
+        raise ValueError("saved zones.tif contains labels outside the original zone range")
+    np.add.at(counts_base, (inv, base_lab), 1)
     base_block_lab = counts_base.argmax(axis=1)
     rng = np.random.default_rng(42)
     rows = []
@@ -100,7 +106,7 @@ def main() -> None:
             "max_cluster_blocks": int(sizes.max()),
             "cluster_block_counts": [int(x) for x in sizes],
         })
-    # bootstrap 80% of blocks, predict all blocks, ARI vs base at K=8
+    # bootstrap 80% of blocks, predict all blocks, ARI vs original saved zones
     boot_aris = []
     for r in range(20):
         idx = rng.choice(nb, size=int(0.8 * nb), replace=False)
@@ -109,6 +115,8 @@ def main() -> None:
         boot_aris.append(float(adjusted_rand_score(base_block_lab, pred)))
     summary = {
         "n_blocks": int(nb),
+        "original_k": original_K,
+        "tested_k": K,
         f"k{K}_seed_stability_median_ARI": float(next(r for r in rows if r["k"] == K)["seed_median_ARI_vs_seed42"]),
         f"k{K}_seed_min_ARI": float(next(r for r in rows if r["k"] == K)["seed_min_ARI"]),
         f"k{K}_bootstrap_80pct_median_ARI_vs_current": float(np.median(boot_aris)),
