@@ -98,7 +98,7 @@ zone feature); never infer that residual gaps are missing from the exported rast
 A boundary pull does not pull harvest history. After adding a paddock boundary from Operations
 Centre, check its operations for each relevant season before accepting blank yield maps:
 
-1. Query the agent socket for `operations(field, season=YYYY)`. Each operation row has `id`,
+1. Get the field ID from the farm-filtered listing (`deere-agent fields --farm NAME`) and query the agent socket for `operations(field_id, season=YYYY)`. Each operation row has `id`,
    `cropSeason` and `operationType`; a harvest op has `operationType == "harvest"`.
 2. Export it with `deere-agent export --field NAME --season YYYY --type harvest --output-dir <dir>`
    (or `export-operation` for one operation ID). This writes a ZIP with the original shapefile

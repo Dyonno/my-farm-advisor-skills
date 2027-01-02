@@ -5,14 +5,23 @@ scripts. All paths below are placeholders (`RUN=/path/to/run/<farm>`, `OUT=$RUN/
 
 ## 1. Boundaries first
 
-1. Pull active boundaries through the private Deere agent socket:
-   `deere-agent boundaries > $RUN/active_boundaries.json` (and `deere-agent fields`).
-2. Establish the farm-to-field mapping. Join active fields on `field_id` to the farm labels already
-   used for the property; do not assume every active field in the organization belongs to the
-   named farms. Compute nearest-farm distance, overlap and touch status for every unmatched active
-   field and save an `excluded_active_fields_audit_*.csv` (see `deere-active-boundaries.md`).
-   Keep excluded fields only when they are clearly separate (>20 km and no overlap/touch); ask the
-   user about any near/adjacent unmatched field.
+1. Use direct farm-name queries through the updated Deere client/agent:
+   `deere-agent farms > $RUN/farms.json` lists farm IDs/names represented by visible fields;
+   `deere-agent fields --farm "Farm name" > $RUN/farm-fields.json` filters by farm name
+   (`--farm-id FARM_ID` for an ID; desktop `deere` has the same commands). Then pull
+   `deere-agent boundaries > $RUN/active_boundaries.json` and keep only boundaries whose
+   `field_id` is in the farm field list. Fields include embedded `farms` memberships plus
+   `farm_id`/`farm_name` when exactly one membership is known. Use field IDs for operations and
+   exports, never names where duplicates exist. Farm discovery uses Fields API `embed=farms`;
+   the standalone Farms API may return 403. If the deployed agent service lacks farm metadata,
+   fall back to the desktop client or join active fields on `field_id` to the old farm-labelled
+   GPKG and audit spatially.
+2. Establish and audit the farm-to-field mapping. Confirm the farm-filtered field IDs, then
+   compute nearest-farm distance, overlap and touch status for every unmatched active field and
+   save an `excluded_active_fields_audit_*.csv` (see `deere-active-boundaries.md`). Keep excluded
+   fields only when they are clearly separate (>20 km and no overlap/touch); ask the user about
+   any near/adjacent unmatched field. The farm-filtered listing should already include newly
+   added farm fields; use the old GPKG only as a cross-check/fallback.
 3. Build a clean single-layer `boundaries.gpkg` with `field, farm, field_id, export_date, area_ha`
    plus boundary provenance columns, layer name `active_field_boundaries`. Verify
    `pyogrio.list_layers()` shows one layer. Back up the prior GPKG first.
@@ -20,7 +29,8 @@ scripts. All paths below are placeholders (`RUN=/path/to/run/<farm>`, `OUT=$RUN/
 ## 2. Harvest yield history
 
 1. For every paddock (especially newly added boundaries), query Operations Centre operations:
-   `operations(field, season=YYYY)`; look for `operationType == "harvest"`.
+   `deere-agent operations --field FIELD_ID --season YYYY` (or `deere operations ...`); look for
+   `operationType == "harvest"`. Use field IDs from the farm-filtered field listing.
 2. Export available harvest operations with
    `deere-agent export --field NAME --season YYYY --type harvest --output-dir ...`, unzip the
    `doc/` shapefiles into `$RUN/yield/extracted/<season>/<farm>/`, and update

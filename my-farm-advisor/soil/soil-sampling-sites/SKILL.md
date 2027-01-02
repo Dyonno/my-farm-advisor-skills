@@ -4,7 +4,7 @@ description: "Select soil sampling sites: zones and absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.24.0"
+  version: "1.25.0"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -43,9 +43,7 @@ Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybr
   fetch the `_05_`/`_95_` DAP components, depth-weight to 0-10 cm, and compare zone-mean range with
   the median interval half-width before treating modelled soil differences as real.
 - When refreshing the model boundary file from John Deere Operations Centre active boundaries,
-  follow [references/deere-active-boundaries.md](references/deere-active-boundaries.md): direct farm-name filtering is available in the Deere client (`deere farms`, `deere fields --farm NAME`; the private agent socket needs redeploy before it exposes farm names), pull the
-  active-boundary GeoJSON from the deere-agent socket, join existing farm labels on `field_id`
-  (an organization can contain other distant farms), write a clean single-layer GPKG, and rerun
+  follow [references/deere-active-boundaries.md](references/deere-active-boundaries.md): direct farm filtering is available in the updated Deere client/agent (`deere-agent farms`, `deere-agent fields --farm NAME`/`--farm-id`; fields include `farms`, `farm_id`, `farm_name`, using Fields API `embed=farms`; standalone Farms API may 403), pull the active-boundary GeoJSON from the deere-agent socket, keep boundaries whose `field_id` belongs to the farm field list, cross-check old farm labels and audit excluded active fields spatially (an organization can contain other distant farms), write a clean single-layer GPKG, and rerun
   the full model because boundary geometry changes alter masks and cached features. After adding
   a newly onboarded field, check Operations Centre for its harvest operations too: a boundary
   does not pull its yield history, and a missing harvest archive leaves that paddock blank in the
