@@ -2679,7 +2679,15 @@ def select_hybrid(
 
     # ---------------- extras: area-proportional across zones, spacing to all sites
     if E > 0:
-        if E >= K:
+        if str(getattr(args, "zone_allocation", "area")) == "equal":
+            base = E // K
+            tgt = np.full(K, base, dtype=int)
+            rem = E - int(tgt.sum())
+            if rem > 0:
+                raw = rem * areas / areas.sum()
+                for z in np.argsort(-raw)[:rem]:
+                    tgt[z] += 1
+        elif E >= K:
             tgt = np.ones(K, dtype=int)
             raw = (E - K) * areas / areas.sum()
             add = np.floor(raw).astype(int)
@@ -3315,6 +3323,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--min-area-ha", type=float, default=5.0, help="drop paddocks smaller than this (default 5 ha; feedlots)")
     s.add_argument("--headland-m", type=float, default=36.0, help="production headland width; interior erosion = headland (default 36 m)")
     s.add_argument("--plot-radius-m", type=float, default=20.0)
+    s.add_argument("--zone-allocation", choices=["area", "equal"], default="area",
+                   help="hybrid extra-site allocation across zones: area (default, largest remainder) or equal (as even as possible)")
     s.add_argument("--site-buffer-m", type=float, default=0.0,
                    help="extra clearance from paddock boundary for site centres, added to headland (e.g. 20 m plot radius => 56 m total)")
     s.add_argument("--site-separation-m", type=float, default=250.0, help="cap on site spacing inside a paddock (m)")

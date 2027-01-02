@@ -123,6 +123,17 @@ cloud, not trees; the 36 m headland removes many fence lines but not internal tr
 NDVI moderately is reasonable, especially the tree-sensitive p90/CV metrics, but validate with
 the field pilot rather than treating ARI as an objective.
 
+## Do not split the farm by yield availability
+
+A yield/no-yield paddock split looks like it solves missingness but confounds the strata with
+harvest-record availability. At Greater Burrandong the 21 yield paddocks vs 19 no-yield paddocks
+have mean area 67.6 vs 28.9 ha, interior 38.4 vs 16.8 ha, NDVI 0.35 vs 0.44, elevation 321 vs
+302 m and slope 4.7% vs 6.0% — the split mainly separates large, lower-NDVI, higher, flatter
+paddocks from smaller, greener, lower, steeper ones. Two separate K=6 models also cannot be
+compared across groups and leave ~3 paddocks per stratum in the no-yield group. Keep one
+farm-wide model (masked yield or no-soil/no-yield strata) and overlay `yield_farm` only inside
+observed paddocks, reporting per-stratum coverage; run a split only as a labelled diagnostic.
+
 ## Group ablation — zero one group at a time
 
 Weight sweeps move the centre of the mix; group ablation shows which evidence the partition

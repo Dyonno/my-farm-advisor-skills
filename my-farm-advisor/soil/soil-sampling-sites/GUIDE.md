@@ -403,3 +403,8 @@ The five SLGA soil attributes are excluded from the zonal model (`--weights '{"s
 ## Site buffer
 
 `--site-buffer-m 20` (Greater Burrandong current setting) constrains site centres to headland + plot radius = 56 m from the paddock boundary while keeping the stratum-definition interior at 36 m. This is a site-placement constraint only, not a change to zone features/areas.
+
+
+## Current build (58 sites)
+
+Canonical Greater Burrandong run: `--total-sites 58 --farm-zones 6 --weights '{"soil":0}' --zone-allocation equal --site-buffer-m 20`, giving 40 paddock anchors + 3 zone sites per stratum (18 zone sites), 40 paddocks, 56 m centre clearance. `--zone-allocation equal` splits the extra-site budget as evenly as possible across strata instead of area-proportional allocation.
