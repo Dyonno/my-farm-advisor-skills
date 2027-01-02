@@ -191,7 +191,12 @@ default 36 m only; plot radius 20 m is not added):
   heterogeneity penalty). `--site-placement random` and `spatial_balanced` are seeded alternatives
   and record `placement`, `candidate_pixels` and approximate inclusion probability. Spacing tries
   the requested `--site-separation-m` or half only; every site records `separation_used_m` and
-  `constraints_relaxed` (`separation_half` if relaxed). Requested versus achieved anchors, stratum
+  `constraints_relaxed` (`separation_half` if relaxed); already selected pixels are always excluded,
+  even when `--site-separation-m 0`. Relaxing a requested `--site-buffer-m` is opt-in via
+  `--allow-buffer-relax` (default off: an anchor with no buffer-cleared pixel is reported as
+  unplaced rather than placed inside the buffer; when allowed it records `site_buffer`). Narrow or
+  zero-interior paddocks excluded from the anchor budget are listed in
+  `selection.budget.excluded_paddocks` and the report. Requested versus achieved anchors, stratum
   counts, total sites and any spatial shortfalls are recorded in `selection.budget`,
   `zone_rows[].shortfall_sites` and `report.md`; shortfalls are never silently treated as met.
 - `sites.csv` records `zone_id` (1..K; actual stratum), `dominant_zone_id` for anchors, `role`
