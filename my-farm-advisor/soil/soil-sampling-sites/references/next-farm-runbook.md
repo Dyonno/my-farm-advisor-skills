@@ -89,6 +89,18 @@ If `zone_stability_summary.json` or `slga_uncertainty_summary.json` exist beside
 uses them; otherwise those sections are blank. The SLGA prediction-interval audit procedure is in
 `slga-prediction-intervals.md`; the design review gate is in `design-review-gate.md`.
 
+## Porting this skill to another skills repo
+
+When adding this skill to another skills checkout (for example `agent-skills`):
+
+1. Copy the whole skill directory into that repo's skills directory (for `agent-skills`, `.agents/skills/soil-sampling-sites/`), excluding `__pycache__`. Keep `src/`, `scripts/`, `references/`, `SKILL.md`, `GUIDE.md` and `AGENTS.md` together.
+2. Bundle any files the skill links to outside its own directory (for example `soil-routing.md`, the australia-soil and soilgrids provider guides, and `field-boundary-sources.md`) into the skill's own `references/` and rewrite the relative links. Do not leave links pointing at sibling skill directories that are absent from the destination repo.
+3. Bundle the **executable provider modules** the model imports, not just their guides: copy `australia-soil/src/australia_soil.py` to `providers/australia-soil/src/` and `soilgrids-global/src/soilgrids_global.py` to `providers/soilgrids-global/src/` inside the skill. `_soil_module_path()` must check the sibling repo path first and then `here.parents[1] / "providers" / subdir / "src"`; otherwise the destination skill passes link checks but default soil fetching raises `ImportError` in a fresh checkout. Verify both provider modules resolve and import from the copied tree.
+4. Do not create bare sibling directories under a skills directory such as `.agents/skills/` for supporting material: repo skill-discovery tests treat every directory there as a skill and require every such directory to have a registered `SKILL.md`. Put support files inside the skill's `references/` and `providers/` instead.
+5. Register the skill in the destination repo's index files (for `agent-skills`: `AGENTS.md` and `README.md`) with the exact relative path to `SKILL.md`.
+6. Run the destination repo's skill/link validator (`python tests/test_skills.py` in `agent-skills`, using an environment with PyYAML), and run the copied skill's `selftest` plus an explicit import check for both bundled provider modules. Fix any broken local links or missing provider modules before committing.
+7. Keep the destination copy in sync with later skill edits by copying the skill directory again after changes; do not maintain two independently edited copies.
+
 ## 5. Verify before calling it finished
 
 - `selftest` and `./scripts/validate.sh` pass.

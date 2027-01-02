@@ -89,7 +89,7 @@ available groups per paddock, but for `yield_farm` used in farm-wide zones, audi
 every stage: raw cells -> allowed nearest fill -> saved feature -> block observation mask. A
 paddock may pass `--yield-min-coverage` while retaining gaps; the 30 m fill does not imply all
 interior cells are supported. Keep residual cells NaN, reject blocks with no observed zone
-features, and report raw coverage, filled coverage and cell counts separately. `provenance.json`
+features (`selection.blocks_rejected_no_obs`; `kmeans_masked()` raises if given one), and report raw coverage, filled coverage and cell counts separately. `provenance.json`
 should distinguish `yield` (within-paddock site-scoring feature) from `yield_farm` (farm-relative
 zone feature); never infer that residual gaps are missing from the exported raster unless verified.
 

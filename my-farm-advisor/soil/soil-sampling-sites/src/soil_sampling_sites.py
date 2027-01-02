@@ -2380,6 +2380,8 @@ def kmeans_masked(X: np.ndarray, obs: np.ndarray, w: np.ndarray, k: int, *,
     w = np.asarray(w, dtype="float64")
     w = w / (w.sum() or 1.0)
     n, F = X.shape
+    if np.any(~np.any(obs, axis=1)):
+        raise ValueError("kmeans_masked received block(s) with no observed features; filter/reject them before clustering")
     colmean = np.zeros(F)
     for j in range(F):
         m = obs[:, j]
@@ -2550,6 +2552,13 @@ def select_hybrid(
         Xb[:, j] = sums / np.maximum(cnt, 1)
         obs[:, j] = (cnt / np.maximum(tot_b, 1)) >= 0.8
 
+    valid_blocks = np.any(obs, axis=1)
+    n_blocks_rejected = int((~valid_blocks).sum())
+    if not valid_blocks.any():
+        raise SystemExit("no 40 m blocks have observed zone features after masking")
+    Xbf = Xb[valid_blocks]
+    obsf = obs[valid_blocks]
+
     # ---------------- zone count: statistical diagnostics unless user supplied
     k_diag: list[dict[str, Any]] = []
     if getattr(args, "farm_zones", None):
@@ -2559,12 +2568,12 @@ def select_hybrid(
         kmax = int(min(24, max(3, total // 3)))
         colmean = np.zeros(F)
         for j in range(F):
-            m = obs[:, j]
-            colmean[j] = float(Xb[m, j].mean()) if m.any() else 0.0
-        wsum = obs @ zone_w_arr
-        total_ss = float((np.where(obs, (Xb - colmean) ** 2, 0.0) @ zone_w_arr / np.maximum(wsum, 1e-9)).sum()) or 1.0
+            m = obsf[:, j]
+            colmean[j] = float(Xbf[m, j].mean()) if m.any() else 0.0
+        wsum = obsf @ zone_w_arr
+        total_ss = float((np.where(obsf, (Xbf - colmean) ** 2, 0.0) @ zone_w_arr / np.maximum(wsum, 1e-9)).sum()) or 1.0
         for kk in range(2, kmax + 1):
-            inert_i, _lab, _C, _mind = kmeans_masked(Xb, obs, zone_w_arr, kk, seed=42, n_init=2, max_iter=60)
+            inert_i, _lab, _C, _mind = kmeans_masked(Xbf, obsf, zone_w_arr, kk, seed=42, n_init=2, max_iter=60)
             k_diag.append({"k": kk, "inertia": round(float(inert_i), 4),
                            "var_explained": round(float(1 - inert_i / total_ss), 4)})
         ks_arr = np.array([d["k"] for d in k_diag], dtype=float)
@@ -2576,12 +2585,14 @@ def select_hybrid(
         K = int(ks_arr[int(np.argmax(dist_line))])
         kmethod = "inertia elbow (max distance to chord, Kneedle-style) over k=2..%d" % kmax
         log_fn("Zone count diagnostics: " + ", ".join(f"k={d['k']}: var={d['var_explained']:.2f}" for d in k_diag))
-    K = int(min(max(2, K), max(2, len(Xb) // 5)))
-    inert_f, labels_block, centers, mind_block = kmeans_masked(Xb, obs, zone_w_arr, K, seed=42, n_init=6, max_iter=100)
+    K = int(min(max(2, K), max(2, len(Xbf) // 5)))
+    inert_f, labels_fit, centers, mind_block = kmeans_masked(Xbf, obsf, zone_w_arr, K, seed=42, n_init=6, max_iter=100)
+    labels_block = np.full(len(Xb), -1, dtype=int)
+    labels_block[valid_blocks] = labels_fit
     labels_px = labels_block[inv]
     labels_grid = np.full(grid.shape(), -1, dtype=np.int16)
     labels_grid[rows_all, cols_all] = labels_px.astype(np.int16)
-    areas = np.bincount(labels_px, minlength=K).astype(float)
+    areas = np.bincount(labels_px[labels_px >= 0], minlength=K).astype(float)
     obs_pix = np.isfinite(Zpix)
     wsum_pix = obs_pix @ zone_w_arr
     d2_all = np.zeros(len(rows_all), dtype="float32")
@@ -2597,7 +2608,8 @@ def select_hybrid(
                  "zone_weights": {f: round(float(w), 3) for f, w in zip(zone_feats, zone_w_arr)},
                  "yield_farm_in_zones": has_yf,
                  "yield_farm_coverage": round(float(np.isfinite(yf[interior]).mean()), 3) if yf is not None else 0.0,
-                 "zone_estimand": "paddock-coverage anchors are separate from the area-allocated zone-stratum sample; use zone_sites for zone estimates and report anchors separately"})
+                 "zone_estimand": "paddock-coverage anchors are separate from the area-allocated zone-stratum sample; use zone_sites for zone estimates and report anchors separately",
+                 "blocks_rejected_no_obs": n_blocks_rejected})
 
     # ---------------- paddock metadata + anchors in each paddock's dominant zone
     for fid in fids:
@@ -3221,6 +3233,7 @@ def run(args: argparse.Namespace) -> int:
             "site_placement": str(getattr(args, "site_placement", "centroid")),
             "prefer_yield_paddocks": bool(getattr(args, "prefer_yield_paddocks", False)),
             "zone_estimand": hybrid_info.get("zone_estimand"),
+            "blocks_rejected_no_obs": hybrid_info.get("blocks_rejected_no_obs", 0),
             "site_separation_m_cap": args.site_separation_m,
             "zone_rows": zone_rows,
             "strata_res_m": args.strata_res_m,
@@ -3321,6 +3334,12 @@ def selftest() -> int:
     assert np.isclose(out_t[5, 7], 2.0), "within-radius yield gap was not filled"
     assert np.isnan(out_t[5, 9]), "yield gap beyond fill radius should remain NaN"
     assert bool(filled_t[5, 7]) and not bool(filled_t[5, 9]), "fill mask did not mark only the within-radius gap"
+    try:
+        kmeans_masked(np.array([[1.0, 2.0], [3.0, 4.0]]), np.array([[True, True], [False, False]]), np.array([0.5, 0.5]), 2)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("kmeans_masked accepted a block with no observed features")
     print(f"selftest OK: silhouette k={k}, dispersion homogeneous k={k_h} / variable k={k_v}, sites={len(chosen)}; yield gap fill preserves NaN")
     return 0
 

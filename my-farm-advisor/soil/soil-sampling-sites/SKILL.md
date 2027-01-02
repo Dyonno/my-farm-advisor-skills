@@ -4,7 +4,7 @@ description: "Select soil sampling sites: zones and absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.25.1"
+  version: "1.26.2"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -18,6 +18,7 @@ Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybr
 ## Start here
 
 - For a new property, start with [references/next-farm-runbook.md](references/next-farm-runbook.md): boundary pull/filter/audit, harvest history check, generic model command, packaged zone-guide scripts (`scripts/zone_report.py`, `scripts/make_zone_page.py`) and the K-stability audit (`scripts/audit_k_stability.py`, `scripts/audit_slga_uncertainty.py`).
+- When copying this skill into another skills checkout (for example `agent-skills`), follow the packaging checklist at the end of [references/next-farm-runbook.md](references/next-farm-runbook.md): copy the whole skill, bundle external references **and the executable soil-provider modules** (`providers/australia-soil/src/australia_soil.py`, `providers/soilgrids-global/src/soilgrids_global.py`) under the skill, make `_soil_module_path()` fall back to the bundled providers when sibling repo directories are absent, rewrite relative links, register it in `AGENTS.md` and `README.md`, then run the destination repo's skill/link tests. A link-valid copy that omits these modules still fails at default `--soil-source auto`.
 - Read [GUIDE.md](GUIDE.md) for the method, data sources, and output schema. GUIDE's opening
   paragraph and §6 first weight bullet still quote the legacy per-paddock defaults; GUIDE §1 grid/masks
   and §8 still say the interior is eroded by headland + plot radius, but the current rule is
@@ -279,6 +280,7 @@ adaptive spacing and at least `headland_m` from the fence.
   (equal groups; one shifted weighting, `--reuse-features` in a variant dir) and report the
   range of counts/movement instead of defending one weighting. Rationale, levels and the
   sensitivity protocol: [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md).
+- **Blocks with no observed zone features are rejected before clustering.** In hybrid zone clustering, any 40 m block whose observation mask is all-False is dropped before diagnostics/k-means and its pixels remain unassigned (`zones.tif = -1`); `kmeans_masked()` also raises `ValueError` if passed such a block. `provenance.json` -> `selection.blocks_rejected_no_obs` records the count. Do not silently assign an all-missing block to cluster 0 via the `max(wsum, 1e-9)` distance fallback.
 - **Zero-weight groups must be skipped everywhere.** Setting a group to 0 (`--weights '{"soil":0}'`) must remove it from the design/zone feature list and from `paddock_design`; guard both with `float(gw.get(grp, 0.0)) <= 0` and check `selection.zone_features` omits it. Without the guard the code raises `KeyError` on a feature absent from `z_arrays`. Removing soil changed the Burrandong partition materially (K=8 zone ARI 0.525 vs with-soil; K=6 ARI 0.41 vs with-soil, 49/90 sites within 100 m), so SLGA layers are not neutral.
 - **Changing the interior mask invalidates cached features.** `elev_abs`, `slope_pct` and
   `yield_farm` are built on the eroded interior and gated on finite coverage (0.95 for terrain,
