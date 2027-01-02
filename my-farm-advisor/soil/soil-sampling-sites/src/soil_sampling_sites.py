@@ -3383,7 +3383,58 @@ def selftest() -> int:
         pass
     else:
         raise AssertionError("kmeans_masked accepted a block with no observed features")
-    print(f"selftest OK: silhouette k={k}, dispersion homogeneous k={k_h} / variable k={k_v}, sites={len(chosen)}; yield gap fill preserves NaN")
+    # hybrid farm-wide design regression: anchors, equal zone allocation, actual-zone labels, spacing fields
+    g2 = gpd.GeoDataFrame(
+        {"field": ["test_a", "test_b"], "farm": ["selftest", "selftest"],
+         "field_id": ["selftest-a", "selftest-b"]},
+        geometry=[box(0, 0, 1200, 1200), box(1300, 0, 2500, 1200)], crs=GRID_CRS,
+    )
+    grid2 = make_grid(g2, res_m=10, pad_m=50)
+    idx2, names2 = rasterize_fields(g2, grid2, "field")
+    interior2 = rasterize_eroded(g2, grid2, 40) > 0
+    yy2, xx2 = np.mgrid[0:grid2.height, 0:grid2.width]
+    x2 = xx2 * 10.0
+    base2 = np.where(x2 < 800, 0.25, np.where(x2 < 1700, 0.50, 0.75)).astype("float32")
+    noise2 = np.random.default_rng(7).normal(0, 0.01, base2.shape).astype("float32")
+    features2 = {
+        "ndvi_median": base2 + noise2, "ndvi_p10": base2 - 0.08 + noise2,
+        "ndvi_p90": base2 + 0.08 + noise2, "ndvi_cv": (1.0 - base2) * 0.5 + noise2,
+        "barest_blue": (1.0 - base2) * 0.2 + 0.05 + noise2, "bare_bsi": (0.5 - base2) * 0.5 + noise2,
+        "clay": (base2 * 30).astype("float32") + noise2 * 100,
+        "sand": (90 - base2 * 30).astype("float32") + noise2 * 100,
+        "soc": (base2 * 3).astype("float32") + noise2,
+        "ph": (6.5 - base2 * 1.0).astype("float32") + noise2,
+        "cec": (base2 * 15).astype("float32") + noise2 * 10,
+    }
+    _, design2 = assemble_design(features2, interior2)
+    args2 = argparse.Namespace(
+        res_m=10.0, strata_res_m=40.0, site_separation_m=20.0, site_placement="centroid",
+        prefer_yield_paddocks=False, design="hybrid", min_per_paddock=1, total_sites=8,
+        farm_zones=2, zone_allocation="equal", _site_allow=interior2,
+    )
+    h2 = np.ones(grid2.shape(), dtype="float32")
+    chosen2, pad_meta2, zone_rows2, seps2, info2 = select_hybrid(
+        args2, features2, design2, grid2, g2, names2, interior2, idx2, h2, block_px=4,
+        log_fn=lambda msg: None,
+    )
+    assert info2["farm_zones"] == 2, f"hybrid expected 2 farm-wide strata, got {info2['farm_zones']}"
+    assert len(chosen2) == 8, f"hybrid expected 8 sites (2 anchors + 6 zone), got {len(chosen2)}"
+    roles2 = [s.get("role") for s in chosen2]
+    assert roles2.count("anchor") == 2 and roles2.count("zone") == 6, f"unexpected hybrid roles: {roles2}"
+    zr2 = {int(r["zone"]): r for r in zone_rows2}
+    assert all(int(r["zone_sites"]) == 3 for r in zr2.values()), f"equal allocation failed: {zone_rows2}"
+    zones2 = info2["zone_labels"]
+    for s in chosen2:
+        actual = int(zones2[s["row"], s["col"]]) + 1
+        assert int(s["zone_id"]) == actual, f"site {s} zone_id {s['zone_id']} != actual stratum {actual}"
+        assert float(s.get("separation_used_m", -1)) > 0, f"site missing separation_used_m: {s}"
+        assert isinstance(s.get("constraints_relaxed", None), list), f"site missing constraints_relaxed: {s}"
+        if s.get("anchor"):
+            assert int(s.get("dominant_zone_id", 0)) >= 1, f"anchor missing dominant_zone_id: {s}"
+            if int(s["zone_id"]) != int(s["dominant_zone_id"]):
+                assert "dominant_zone" in s["constraints_relaxed"], f"anchor outside dominant without flag: {s}"
+
+    print(f"selftest OK: silhouette k={k}, dispersion homogeneous k={k_h} / variable k={k_v}, sites={len(chosen)}; hybrid K={info2['farm_zones']} anchors={roles2.count('anchor')} zone sites={roles2.count('zone')}; yield gap fill preserves NaN")
     return 0
 
 

@@ -353,9 +353,7 @@ usually a self-contained **HTML info page with images** (`index.html` + `images/
 
 ## Validation
 
-- `python src/soil_sampling_sites.py selftest` — synthetic 3-zone field must return k=3, three
-  interior sites spanning the zones; the yield-gap check must fill a gap inside 30 m and leave a
-  gap beyond it as NaN (not a zero observation).
+- `python src/soil_sampling_sites.py selftest` — exercises the legacy synthetic 3-zone field and the **default hybrid farm-wide design** (2 paddocks, K=2, 8 sites = 2 anchors + 6 equal zone sites, actual-zone labels/dominant-zone flags, spacing fields), plus yield-gap NaN preservation and zero-observation block rejection.
 - With a harvest directory: `provenance.json` -> `terrain.paddocks_with_terrain` (40/40 with
   CopDEM fill), `terrain.copernicus_fill`, `terrain.field_stats[*].coverage`; every site has finite
   `elev_abs`/`slope_pct`, and `selection.zone_features` includes `elev_abs` and `slope_pct` when
