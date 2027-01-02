@@ -4,7 +4,7 @@ description: "Select soil sampling sites: zones and absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.17.0"
+  version: "1.18.0"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -13,7 +13,7 @@ metadata:
 
 _Pick defensible soil-test sites from satellite, soil, yield and harvest-DEM evidence._
 
-Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybrid`): one purposive anchor per paddock in its dominant farm-wide class plus area-allocated extra sites. The anchors are added after extra-site allocation, so final counts including anchors are not necessarily proportional to class area. Centroid-nearest locations are not probability samples; assigning anchors a class label does not make them unbiased class replicates. Call these labels covariate strata unless contiguous, actionable management units and soil-property contrasts have been validated. K defaults to a max-distance-to-chord inertia heuristic over k=2..24; it is a project rule, not evidence that the data contain natural classes. When a seed/bootstrap stability audit shows a lower K is materially more reproducible, prefer that lower stable K and document the choice (the current Greater Burrandong canonical run is `--farm-zones 6 --weights '{"soil":0}' --total-sites 58 --zone-allocation equal --site-buffer-m 20`; K=8 came from the auto elbow but K=6 had seed median ARI 0.998 vs 0.919). `--design zones` drops anchors; legacy `--design per_paddock` uses one site per local stratum. None of these designs alone supports unbiased means, confidence intervals, or soil-property maps.
+Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybrid`): one purposive anchor per paddock in its dominant farm-wide class plus area-allocated extra sites. The anchors are added after extra-site allocation, so final counts including anchors are not necessarily proportional to class area. Centroid-nearest locations are not probability samples; assigning anchors a class label does not make them unbiased class replicates. Call these labels covariate strata unless contiguous, actionable management units and soil-property contrasts have been validated. K defaults to a max-distance-to-chord inertia heuristic over k=2..24; it is a project rule, not evidence that the data contain natural classes. When a seed/bootstrap stability audit shows a lower K is materially more reproducible, prefer that lower stable K and document the choice (the current Greater Burrandong canonical run is `--farm-zones 6 --weights '{"soil":0}' --total-sites 58 --zone-allocation equal --site-buffer-m 20 --prefer-yield-paddocks`; K=8 came from the auto elbow but K=6 had seed median ARI 0.998 vs 0.919). `--design zones` drops anchors; legacy `--design per_paddock` uses one site per local stratum. None of these designs alone supports unbiased means, confidence intervals, or soil-property maps.
 
 ## Start here
 

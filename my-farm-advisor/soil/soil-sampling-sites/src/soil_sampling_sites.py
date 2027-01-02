@@ -1900,6 +1900,7 @@ def write_sites(
             "constraints_relaxed": ";".join(s["constraints_relaxed"]),
             "zone_id": int(s.get("zone_id", 0)),
             "role": str(s.get("role", "")),
+            "placement_preference": str(s.get("placement_preference", "")),
         }
         for f, arr in features.items():
             if arr is not None:
@@ -2678,6 +2679,16 @@ def select_hybrid(
     E = max(0, total - n_anchor)
 
     # ---------------- extras: area-proportional across zones, spacing to all sites
+    prefer_yield = bool(getattr(args, "prefer_yield_paddocks", False))
+    yield_ok = None
+    if prefer_yield:
+        yfarr = features.get("yield_farm")
+        yield_ok = np.zeros(labels_grid.shape, dtype=bool)
+        if yfarr is not None:
+            for fid_ in fids:
+                mf = interior & (interior_idx == fid_)
+                if mf.any() and float(np.isfinite(yfarr[mf]).mean()) >= 0.5:
+                    yield_ok[mf] = True
     if E > 0:
         if str(getattr(args, "zone_allocation", "area")) == "equal":
             base = E // K
@@ -2711,46 +2722,57 @@ def select_hybrid(
                 if site_ok is None:
                     site_ok = interior
                 for _ in range(int(tgt[z])):
-                    cand = (labels_grid == z) & site_ok
+                    cand_base = (labels_grid == z) & site_ok
                     sc = np.full(grid.shape(), np.inf, dtype="float32")
                     sc[rows_all[idx_in], cols_all[idx_in]] = d2
                     sc = sc + 0.5 * hn
-                    tree = cKDTree(np.array(picked_xy)) if picked_xy else None
-                    sep = float(args.site_separation_m)
+                    cand_opts = []
+                    if prefer_yield and yield_ok is not None:
+                        cy = cand_base & yield_ok
+                        if cy.any():
+                            cand_opts.append((cy, "yield_paddock"))
+                    cand_opts.append((cand_base, "fallback" if prefer_yield else placement_mode))
                     chosen_rc = None
-                    for attempt in range(3):
-                        cur = cand.copy()
-                        if tree is not None:
-                            rr, cc = np.nonzero(cur)
-                            if rr.size:
-                                xs = grid.transform.c + (cc + 0.5) * grid.res
-                                ys = grid.transform.f - (rr + 0.5) * grid.res
-                                dist, _ = tree.query(np.c_[xs, ys], k=1)
-                                cur[rr[dist < sep], cc[dist < sep]] = False
-                        if cur.any():
-                            if placement_mode == "random":
-                                rr_, cc_ = np.nonzero(cur)
-                                ii_ = int(rng_place.integers(len(rr_)))
-                                r_, c_ = int(rr_[ii_]), int(cc_[ii_])
-                            elif placement_mode == "spatial_balanced":
-                                if z not in bal_orders:
-                                    bal_orders[z] = _halton_order(labels_grid == z, rng_place)
-                                hit_ = None
-                                for r_, c_ in bal_orders[z]:
-                                    if cur[r_, c_]:
-                                        hit_ = (r_, c_)
-                                        break
-                                if hit_ is None:
+                    chosen_pref = cand_opts[-1][1]
+                    for cand_, pref_ in cand_opts:
+                        sep = float(args.site_separation_m)
+                        tree = cKDTree(np.array(picked_xy)) if picked_xy else None
+                        for attempt in range(3):
+                            cur = cand_.copy()
+                            if tree is not None:
+                                rr, cc = np.nonzero(cur)
+                                if rr.size:
+                                    xs = grid.transform.c + (cc + 0.5) * grid.res
+                                    ys = grid.transform.f - (rr + 0.5) * grid.res
+                                    dist, _ = tree.query(np.c_[xs, ys], k=1)
+                                    cur[rr[dist < sep], cc[dist < sep]] = False
+                            if cur.any():
+                                if placement_mode == "random":
                                     rr_, cc_ = np.nonzero(cur)
                                     ii_ = int(rng_place.integers(len(rr_)))
-                                    hit_ = (int(rr_[ii_]), int(cc_[ii_]))
-                                r_, c_ = hit_
-                            else:
-                                s_ = np.where(cur, sc, np.inf)
-                                r_, c_ = np.unravel_index(int(np.argmin(s_)), s_.shape)
-                            chosen_rc = (int(r_), int(c_))
+                                    r_, c_ = int(rr_[ii_]), int(cc_[ii_])
+                                elif placement_mode == "spatial_balanced":
+                                    if z not in bal_orders:
+                                        bal_orders[z] = _halton_order(labels_grid == z, rng_place)
+                                    hit_ = None
+                                    for r_, c_ in bal_orders[z]:
+                                        if cur[r_, c_]:
+                                            hit_ = (r_, c_)
+                                            break
+                                    if hit_ is None:
+                                        rr_, cc_ = np.nonzero(cur)
+                                        ii_ = int(rng_place.integers(len(rr_)))
+                                        hit_ = (int(rr_[ii_]), int(cc_[ii_]))
+                                    r_, c_ = hit_
+                                else:
+                                    s_ = np.where(cur, sc, np.inf)
+                                    r_, c_ = np.unravel_index(int(np.argmin(s_)), s_.shape)
+                                chosen_rc = (int(r_), int(c_))
+                                chosen_pref = pref_
+                                break
+                            sep = sep / 2.0
+                        if chosen_rc is not None:
                             break
-                        sep = sep / 2.0
                     if chosen_rc is None:
                         break
                     r_, c_ = chosen_rc
@@ -2765,6 +2787,7 @@ def select_hybrid(
                         "score": float(sc[r_, c_]), "constraints_relaxed": [],
                         "anchor": False, "zone_id": z + 1, "role": "zone",
                         "placement": str(getattr(args, "site_placement", "centroid")),
+                        "placement_preference": chosen_pref,
                         "candidate_pixels": int(np.count_nonzero(labels_grid == z)),
                         "approx_inclusion_prob": round(float(tgt[z]) / max(1, int(np.count_nonzero(labels_grid == z))), 5),
                     })
@@ -3196,6 +3219,7 @@ def run(args: argparse.Namespace) -> int:
             "yield_farm_in_zones": hybrid_info.get("yield_farm_in_zones", False),
             "yield_farm_coverage": hybrid_info.get("yield_farm_coverage"),
             "site_placement": str(getattr(args, "site_placement", "centroid")),
+            "prefer_yield_paddocks": bool(getattr(args, "prefer_yield_paddocks", False)),
             "zone_estimand": hybrid_info.get("zone_estimand"),
             "site_separation_m_cap": args.site_separation_m,
             "zone_rows": zone_rows,
@@ -3323,6 +3347,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--min-area-ha", type=float, default=5.0, help="drop paddocks smaller than this (default 5 ha; feedlots)")
     s.add_argument("--headland-m", type=float, default=36.0, help="production headland width; interior erosion = headland (default 36 m)")
     s.add_argument("--plot-radius-m", type=float, default=20.0)
+    s.add_argument("--prefer-yield-paddocks", action="store_true",
+                   help="prefer zone-site candidates in paddocks with harvest yield data; fall back when a stratum lacks sufficient yield pixels")
     s.add_argument("--zone-allocation", choices=["area", "equal"], default="area",
                    help="hybrid extra-site allocation across zones: area (default, largest remainder) or equal (as even as possible)")
     s.add_argument("--site-buffer-m", type=float, default=0.0,

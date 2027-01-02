@@ -408,3 +408,8 @@ The five SLGA soil attributes are excluded from the zonal model (`--weights '{"s
 ## Current build (58 sites)
 
 Canonical Greater Burrandong run: `--total-sites 58 --farm-zones 6 --weights '{"soil":0}' --zone-allocation equal --site-buffer-m 20`, giving 40 paddock anchors + 3 zone sites per stratum (18 zone sites), 40 paddocks, 56 m centre clearance. `--zone-allocation equal` splits the extra-site budget as evenly as possible across strata instead of area-proportional allocation.
+
+
+## Yield-paddock preference
+
+`--prefer-yield-paddocks` (current canonical) prefers zone-site locations in paddocks with harvest-yield data, without changing strata or anchors. All 18 zone sites in the current run are in 10 yield-bearing paddocks; each zone site records `placement_preference` (`yield_paddock` or `fallback`).
