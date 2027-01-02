@@ -413,3 +413,8 @@ Canonical Greater Burrandong run: `--total-sites 58 --farm-zones 6 --weights '{"
 ## Yield-paddock preference
 
 `--prefer-yield-paddocks` (current canonical) prefers zone-site locations in paddocks with harvest-yield data, without changing strata or anchors. All 18 zone sites in the current run are in 10 yield-bearing paddocks; each zone site records `placement_preference` (`yield_paddock` or `fallback`).
+
+
+## Current boundary refresh (2027-01-02)
+
+Active boundaries refreshed from John Deere Operations Centre for the 47 fields labelled Burrandong (30), Murroomba (11), Crookys (6); 42 additional active fields 20–30 km north/east of these farm extents were excluded (see `run_burrandong/boundaries_refresh_20270102.md`). The refreshed model run is `out_deere_20270102/` (promoted to `out/`); prior run preserved at `out_pre_deere/`.
