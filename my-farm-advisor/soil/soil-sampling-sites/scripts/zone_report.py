@@ -10,7 +10,7 @@ from matplotlib.patches import Patch
 ap = argparse.ArgumentParser(description="Write zone profiles and figures for a soil-sampling run")
 ap.add_argument("--run-dir", required=True); ap.add_argument("--out-dir", required=True); ap.add_argument("--boundaries", default=None); ap.add_argument("--headland-m", type=float, default=None)
 ARGS = ap.parse_args(); RUN = str(Path(ARGS.run_dir).resolve()); OUT = str(Path(ARGS.out_dir).resolve()); os.makedirs(f"{OUT}/images", exist_ok=True)
-sys.path.insert(0, "/home/coder/workspace/my-farm-advisor-skills/my-farm-advisor/soil/soil-sampling-sites/src")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import soil_sampling_sites as S
 
 bpath = ARGS.boundaries or f"{RUN}/boundaries.gpkg"

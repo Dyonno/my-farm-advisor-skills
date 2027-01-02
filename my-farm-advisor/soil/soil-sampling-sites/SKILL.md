@@ -4,7 +4,7 @@ description: "Select soil sampling sites: zones and absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.21.1"
+  version: "1.24.0"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -19,8 +19,10 @@ Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybr
 
 - For a new property, start with [references/next-farm-runbook.md](references/next-farm-runbook.md): boundary pull/filter/audit, harvest history check, generic model command, packaged zone-guide scripts (`scripts/zone_report.py`, `scripts/make_zone_page.py`) and the K-stability audit (`scripts/audit_k_stability.py`, `scripts/audit_slga_uncertainty.py`).
 - Read [GUIDE.md](GUIDE.md) for the method, data sources, and output schema. GUIDE's opening
-  paragraph and §6 first weight bullet still quote the legacy per-paddock defaults; this SKILL
-  and [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md) are current.
+  paragraph and §6 first weight bullet still quote the legacy per-paddock defaults; GUIDE §1 grid/masks
+  and §8 still say the interior is eroded by headland + plot radius, but the current rule is
+  `--headland-m` only plus a separate `--site-buffer-m` site-centre clearance (56 m in the
+  current run). This SKILL and [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md) are current.
 - Read [AGENTS.md](AGENTS.md) for local edit rules.
 - When the user supplies existing soil-test CSVs or asks whether SLGA matches measured soil,
   follow [references/soil-test-validation.md](references/soil-test-validation.md): inspect
@@ -41,7 +43,7 @@ Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybr
   fetch the `_05_`/`_95_` DAP components, depth-weight to 0-10 cm, and compare zone-mean range with
   the median interval half-width before treating modelled soil differences as real.
 - When refreshing the model boundary file from John Deere Operations Centre active boundaries,
-  follow [references/deere-active-boundaries.md](references/deere-active-boundaries.md): pull the
+  follow [references/deere-active-boundaries.md](references/deere-active-boundaries.md): direct farm-name filtering is available in the Deere client (`deere farms`, `deere fields --farm NAME`; the private agent socket needs redeploy before it exposes farm names), pull the
   active-boundary GeoJSON from the deere-agent socket, join existing farm labels on `field_id`
   (an organization can contain other distant farms), write a clean single-layer GPKG, and rerun
   the full model because boundary geometry changes alter masks and cached features. After adding
@@ -223,7 +225,7 @@ adaptive spacing and at least `headland_m` from the fence.
 - **Yield-paddock preference is a placement rule, not a model change.** `--prefer-yield-paddocks` prefers zone-site candidates in paddocks whose interior has finite `yield_farm` on ≥50% of pixels; if a stratum lacks such candidates it falls back to any eligible pixel and records `placement_preference` (`yield_paddock`/`fallback`) in `sites.csv`. Keep strata, K and weights unchanged; check every stratum still reaches its target zone-site count and inspect per-stratum yield coverage before promoting.  Current Burrandong run: all 18 zone sites fall in 10 yield paddocks, with 41 anchors still covering all 41 paddocks.
 - **Spatially balanced placement is probability-style, not yet exact.** `--site-placement spatial_balanced` orders candidates by a seeded Halton/BAS-style sequence within each zone and applies the same headland/spacing constraints; `random` picks a seeded feasible pixel. Both record `placement`, `candidate_pixels` and `approx_inclusion_prob` (`target / zone candidate pixels`). Hard spacing changes inclusion probabilities, so do not report design-based SEs from `approx_inclusion_prob` without exact or Monte-Carlo inclusion probabilities; anchors remain separate coverage sites.
 - **SLGA prediction intervals can exceed stratum separation.** Auditing the five soil attributes against the SLGA 5th-95th bands showed zone-mean ranges that are only 5-40% of the median interval half-width (clay 0.05, pH 0.10, sand 0.11, CEC 0.30, SOC 0.40). Treat SLGA as a broad modelled prior, not evidence that strata differ in soil; when the zone differences sit inside the prediction intervals, exclude SLGA from the primary strata and use the no-soil model (current Greater Burrandong canonical: `--farm-zones 6 --weights '{"soil":0}'`), carrying SLGA as a post-hoc/pilot covariate. The retrieval, ratio calculation and pixel-weighting options are in [references/slga-prediction-intervals.md](references/slga-prediction-intervals.md).
-- **NDVI includes in-paddock trees; yield is not a clean substitute.** Sentinel-2 NDVI sees any green canopy (crop, pasture, weeds, shelterbelts, scattered trees, plantations); SCL masks cloud, not vegetation, and the 36 m headland removes many fence lines but not internal trees. Lowering NDVI weight is reasonable where tree canopy is known, but do not move that weight wholesale to yield: yield covers only 21/40 paddocks and per-stratum finite coverage can be tiny (current K=6 zones 2-99%; one 'high-yield' stratum only 2% yield coverage). Shift to equal-ish weights or terrain/barest, report per-stratum yield coverage alongside any yield character, and do not call a stratum high-yield when support is negligible. Do not split the farm into yield/no-yield models as the primary design: yield availability is confounded with paddock size and landscape (yield paddocks mean 67.6 ha vs 28.9 ha, NDVI 0.35 vs 0.44, elevation 321 vs 302 m), creates two non-comparable strata, and leaves the no-yield group too small for K=6. Keep one farm-wide model and overlay yield inside observed paddocks. See [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md).
+- **NDVI includes in-paddock trees; yield is not a clean substitute.** Sentinel-2 NDVI sees any green canopy (crop, pasture, weeds, shelterbelts, scattered trees, plantations); SCL masks cloud, not vegetation, and the 36 m headland removes many fence lines but not internal trees. Lowering NDVI weight is reasonable where tree canopy is known, but do not move that weight wholesale to yield: yield covers only 22/41 paddocks and per-stratum finite coverage can be tiny (current K=6 zones 2-99%; one 'high-yield' stratum only 2% yield coverage). Shift to equal-ish weights or terrain/barest, report per-stratum yield coverage alongside any yield character, and do not call a stratum high-yield when support is negligible. Do not split the farm into yield/no-yield models as the primary design: yield availability is confounded with paddock size and landscape (yield paddocks mean 67.6 ha vs 28.9 ha, NDVI 0.35 vs 0.44, elevation 321 vs 302 m), creates two non-comparable strata, and leaves the no-yield group too small for K=6. Keep one farm-wide model and overlay yield inside observed paddocks. See [references/weights-and-sensitivity.md](references/weights-and-sensitivity.md).
 - **Yield is partial and re-weighted per paddock.** Only paddocks with finite yield on ≥80% of
   their interior get the yield group (weight 0.17). Paddocks without yield re-normalise the
   remaining groups in `paddock_design` instead of receiving a neutral yield vote — with terrain
