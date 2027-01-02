@@ -14,7 +14,7 @@ sys.path.insert(0, str(SRC))
 import soil_sampling_sites as S
 
 ap = argparse.ArgumentParser(description="Seed/bootstrap K stability audit for a soil-sampling run")
-ap.add_argument("--run-dir", required=True); ap.add_argument("--boundaries", required=True); ap.add_argument("--k", type=int, default=None)
+ap.add_argument("--run-dir", required=True); ap.add_argument("--boundaries", default=None); ap.add_argument("--k", type=int, default=None)
 A = ap.parse_args(); OUT = Path(A.run_dir).resolve(); RUN_BOUND = A.boundaries
 
 
@@ -27,13 +27,20 @@ def assign_masked(X, obs, w, C):
 
 
 def main() -> None:
-    prov = json.load(open(OUT / "provenance.json"))["selection"]
+    full = json.load(open(OUT / "provenance.json"))
+    prov = full["selection"]
+    params = full.get("params", {})
     zfeats = prov["zone_features"]
     zw = np.array([prov["zone_weights"][f] for f in zfeats], dtype=float)
-    b = gpd.read_file(RUN_BOUND)
-    grid = S.make_grid(b, 10.0, 80.0)
+    import rasterio as _rio
+    with _rio.open(OUT / "features/zones.tif") as ds:
+        grid = S.grid_from_raster(OUT / "features/zones.tif")
+        zones = ds.read(1).astype(int)
     feats = dict(np.load(OUT / "features.npz"))
-    zones = __import__("rasterio").open(OUT / "features/zones.tif").read(1).astype(int)
+    S.assert_grid_alignment(grid, feats, zones)
+    recorded_res = float(params.get("res_m", grid.res))
+    if abs(grid.res - recorded_res) > 1e-6 * max(grid.res, recorded_res, 1e-9):
+        raise ValueError(f"saved zones.tif resolution {grid.res} does not match provenance params.res_m {recorded_res}")
     interior = zones >= 0
     rows_all, cols_all = np.nonzero(interior)
     design = {"z_arrays": {}, "group_weights_input": S.DEFAULT_GROUP_WEIGHTS}
@@ -55,7 +62,7 @@ def main() -> None:
                 z = np.where(np.isfinite(raw), z, np.nan)
         Zcols.append(z[rows_all, cols_all])
     Zpix = np.column_stack(Zcols).astype("float32")
-    block_px = 4
+    block_px = max(1, int(round(float(params.get("strata_res_m", 40.0)) / recorded_res)))
     keys, _, _ = S.block_keys(interior, grid, block_px)
     uniq, inv = np.unique(keys, return_inverse=True)
     nb = len(uniq); F = len(zfeats)

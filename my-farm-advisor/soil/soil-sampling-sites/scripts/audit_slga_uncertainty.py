@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 import soil_sampling_sites as S
 
 ap = argparse.ArgumentParser(description="Audit SLGA 5th/95th prediction intervals for a soil-sampling run")
-ap.add_argument("--run-dir", required=True); ap.add_argument("--boundaries", required=True)
+ap.add_argument("--run-dir", required=True); ap.add_argument("--boundaries", default=None)
 A = ap.parse_args(); OUT = Path(A.run_dir).resolve(); BOUND = A.boundaries
 CACHE = OUT / "cache/slga_unc"
 CACHE.mkdir(parents=True, exist_ok=True)
@@ -94,11 +94,19 @@ def clip(url: str, tif: Path, bbox: tuple[float, float, float, float]) -> None:
 
 
 def main() -> None:
-    b = gpd.read_file(BOUND)
-    bbox = tuple(float(x) for x in b.to_crs(4326).total_bounds)
-    grid = S.make_grid(b, 10.0, 80.0)
+    full = json.load(open(OUT / "provenance.json"))
+    params = full.get("params", {})
+    with rasterio.open(OUT / "features/zones.tif") as zds:
+        grid = S.grid_from_raster(OUT / "features/zones.tif")
+        zones = zds.read(1).astype(int)
+        crs = zds.crs.to_string()
     feats = dict(np.load(OUT / "features.npz"))
-    zones = rasterio.open(OUT / "features/zones.tif").read(1).astype(int)
+    S.assert_grid_alignment(grid, feats, zones)
+    recorded_res = float(params.get("res_m", grid.res))
+    if abs(grid.res - recorded_res) > 1e-6 * max(grid.res, recorded_res, 1e-9):
+        raise ValueError(f"saved zones.tif resolution {grid.res} does not match provenance params.res_m {recorded_res}")
+    # derive the Data-API clip bbox from the saved grid, not a reconstructed boundary grid
+    bbox = tuple(float(x) for x in rasterio.warp.transform_bounds(grid.crs, "EPSG:4326", *grid.bounds))
     interior = zones >= 0
     rows = []
     summary: dict[str, dict] = {}

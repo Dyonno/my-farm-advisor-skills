@@ -16,16 +16,20 @@ import soil_sampling_sites as S
 bpath = ARGS.boundaries or f"{RUN}/boundaries.gpkg"
 b = gpd.read_file(bpath)
 b = b[b.area / 1e4 >= 5].reset_index(drop=True)
-grid = S.make_grid(b, 10, 80)
+prov0 = json.load(open(f"{RUN}/provenance.json"))
+params = prov0.get("params", {})
+with rasterio.open(f"{RUN}/features/zones.tif") as ds:
+    grid = S.grid_from_raster(f"{RUN}/features/zones.tif")
+    zlab = ds.read(1)
+feats = {k: v for k, v in np.load(f"{RUN}/features.npz").items()}
+S.assert_grid_alignment(grid, feats, zlab)
+recorded_res = float(params.get("res_m", grid.res))
+if abs(grid.res - recorded_res) > 1e-6 * max(grid.res, recorded_res, 1e-9):
+    raise ValueError(f"saved zones.tif resolution {grid.res} does not match provenance params.res_m {recorded_res}")
 b = b.to_crs(grid.crs)
 field_idx, field_names = S.rasterize_fields(b, grid)
-prov0 = json.load(open(f"{RUN}/provenance.json"))
-headland = float(ARGS.headland_m if ARGS.headland_m is not None else prov0.get("params", {}).get("headland_m", 36.0))
-interior = S.rasterize_eroded(b, grid, headland) > 0
-feats = {k: v for k, v in np.load(f"{RUN}/features.npz").items()}
-with rasterio.open(f"{RUN}/features/zones.tif") as ds:
-    zlab = ds.read(1)
-    # zone ids were written as 0..K-1 with -1 outside; normalise
+interior = zlab >= 0
+headland = float(ARGS.headland_m if ARGS.headland_m is not None else params.get("headland_m", 36.0))
 K = int(np.nanmax(zlab)) + 1
 zlab = np.where(np.isfinite(zlab), zlab, -1).astype(int)
 sites = pd.read_csv(f"{RUN}/sites.csv")

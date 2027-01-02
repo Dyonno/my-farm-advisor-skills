@@ -149,6 +149,29 @@ def make_grid(gdf: gpd.GeoDataFrame, res_m: float = 10.0, pad_m: float = 80.0) -
     return Grid(from_origin(left, top, res_m, res_m), width, height, GRID_CRS, res_m)
 
 
+def grid_from_raster(path: str | Path) -> Grid:
+    """Create a Grid from a saved analysis raster (authoritative saved geometry)."""
+    import rasterio as _rio
+    with _rio.open(path) as ds:
+        if ds.crs is None:
+            raise ValueError(f"saved raster has no CRS: {path}")
+        res_x = float(abs(ds.transform.a))
+        res_y = float(abs(ds.transform.e))
+        if abs(res_x - res_y) > 1e-6 * max(res_x, res_y, 1e-9):
+            raise ValueError(f"saved raster has non-square pixels: {path}")
+        return Grid(ds.transform, int(ds.width), int(ds.height), ds.crs.to_string(), res_x)
+
+
+def assert_grid_alignment(grid: Grid, features: dict[str, np.ndarray], zones: np.ndarray) -> None:
+    """Fail if saved zone/feature inputs do not share the raster grid extent/shape."""
+    shape = grid.shape()
+    if tuple(zones.shape) != shape:
+        raise ValueError(f"zones shape {zones.shape} does not match saved grid {shape}")
+    for name, arr in (features or {}).items():
+        if arr is not None and tuple(arr.shape) != shape:
+            raise ValueError(f"feature {name} shape {arr.shape} does not match saved grid {shape}")
+
+
 def _resampling(name: str) -> Resampling:
     return {"nearest": Resampling.nearest, "bilinear": Resampling.bilinear, "average": Resampling.average}.get(
         name, Resampling.bilinear
