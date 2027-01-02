@@ -2201,6 +2201,27 @@ def write_report(
             lines.append("Each paddock was stratified **independently**: its own within-paddock feature variability drives "
                          "how many sites it receives, capped at `--max-sites` (default 5).")
     lines.append("")
+    selm_budget = (meta.get("selection", {}) or {}).get("budget") or {}
+    if selm_budget:
+        lines.append("## Sampling budget")
+        lines.append("")
+        lines.append(f"- Requested total: **{selm_budget.get('total_sites_requested')}** (hard upper limit); "
+                     f"achieved: **{selm_budget.get('total_sites_achieved')}**.")
+        lines.append(f"- In-scope paddocks: {selm_budget.get('in_scope_paddocks')} x "
+                     f"--min-per-paddock {selm_budget.get('min_per_paddock')}; anchors requested "
+                     f"{selm_budget.get('anchor_sites_requested')}, achieved {selm_budget.get('anchor_sites_achieved')}.")
+        lines.append(f"- Farm-wide strata: {selm_budget.get('farm_zones')}; mandatory --min-zone-sites "
+                     f"{selm_budget.get('min_zone_sites')} per stratum ({selm_budget.get('min_total_required')} minimum total). "
+                     f"Zone sites requested {selm_budget.get('zone_sites_requested')}, achieved "
+                     f"{selm_budget.get('zone_sites_achieved')}.")
+        shortfalls = selm_budget.get("unfulfilled_constraints") or []
+        if shortfalls:
+            lines.append("- **Unfulfilled constraints:**")
+            for item in shortfalls:
+                lines.append(f"  - {item}")
+        else:
+            lines.append("- All requested allocations were met.")
+        lines.append("")
     lines.append("## Sites per paddock")
     lines.append("")
     lines.append("| field | area ha | interior ha | sites | dispersion before | dispersion after | variance explained | silhouette | min site-boundary dist (m) |")
@@ -2236,7 +2257,7 @@ def write_report(
                  f"in the site's stratum. `dist_to_boundary_m` is the measured distance from the site point to the paddock boundary.")
     if meta.get("selection", {}).get("design") in ("hybrid", "zones"):
         lines.append("")
-        lines.append("`zone_id` is the farm-wide absolute zone of every site (anchors included); `role` is `anchor` (one per paddock) or `zone`. `stratum_share_pct` is the "
+        lines.append("`zone_id` is the farm-wide absolute zone of every site (anchors included); `role` is `anchor` (requested per paddock) or `zone`. `stratum_share_pct` is the "
                      "share of that paddock's interior in the site's farm-wide zone (for an anchor, the share in its dominant "
                      "zone). Dispersion and variance columns in the table above apply only to `--design per_paddock`.")
     if (meta.get("yield") or {}).get("feature_kind") == "relative_yield_index":
@@ -2263,11 +2284,14 @@ def write_report(
                          "penalty), keeping at least " + str(_fmt(selm.get("site_separation_m_cap"), 0)) + " m from every other "
                          "site, relaxing by half if needed. `zone_rows` in provenance.json lists each zone's area and sites.")
         else:
-            lines.append(f"**Hybrid farm-wide budget.** Target {selm.get('total_sites_target')} sites: "
-                     f"{selm.get('anchors')} anchor(s) — one per paddock, placed in the paddock's dominant farm-wide zone "
-                         "(nearest that zone's centroid) — plus "
-                         f"{selm.get('extra_sites')} extra sites allocated across **{selm.get('farm_zones')} farm-wide zones** in "
-                         "proportion to zone area (largest remainder). Anchors are paddock-coverage sites (role=anchor) and are reported separately; zone_sites are the area-allocated zone-stratum sample, not the total including anchors. "
+            lines.append(f"**Hybrid farm-wide budget.** Requested total {selm.get('total_sites_target')} sites (hard upper limit): "
+                     f"{selm.get('anchor_sites_requested', selm.get('anchors'))} anchor(s) requested ({selm.get('anchors')} placed; "
+                     f"{selm.get('min_per_paddock', 1)} per in-scope paddock) in each paddock's dominant farm-wide zone "
+                         "(nearest that zone's centroid) plus "
+                         f"{selm.get('zone_sites_requested', selm.get('extra_sites'))} zone sites requested "
+                         f"({selm.get('extra_sites')} placed) across **{selm.get('farm_zones')} farm-wide zones**; "
+                         f"mandatory minimum additional sites per stratum = {selm.get('min_zone_sites', 0)}. "
+                         "Anchors are paddock-coverage sites (role=anchor) and are reported separately; zone_sites are the stratum sample, not the total including anchors. "
                          "Zones are k-means clusters of 40 m block means over the whole farm using the complete **absolute** layers ("
                          + ", ".join(selm.get("zone_features", [])) + "); "
                          + ("farm-relative yield (`yield_farm`, farm crop-season standardised) is included via masked k-means — "
@@ -2277,7 +2301,7 @@ def write_report(
                          + f"Zone count: {selm.get('k_method') or 'n/a'}. Within each zone an extra site is the pixel nearest the zone "
                          "centroid (plus a local-heterogeneity penalty), keeping at least "
                          f"{_fmt(selm.get('site_separation_m_cap'), 0)} m from every other site, relaxing by half if needed. "
-                         "Per-paddock counts are at least 1 (anchor); `zone_rows` lists each zone's area and total sites.")
+                         "See the Sampling budget section for requested vs achieved counts and any spatial shortfalls; `zone_rows` lists each zone's area, targets and achieved sites.")
     elif selm.get("k_rule", "dispersion") == "dispersion":
         lines.append("For every paddock separately, 40 m block means of the standardised, weighted features were clustered for "
                      "k = 1..`--max-sites` (capped at `floor(interior_ha / --min-ha-per-site)`). Within-stratum dispersion is the "
@@ -2495,20 +2519,30 @@ def select_hybrid(
 
     Zone features: complete absolute groups (NDVI, barest, soil, elevation, slope) plus farm-relative
     yield (yield_farm) where present. Masked k-means (no imputation). K from inertia elbow unless
-    --farm-zones. Anchors: one per paddock, placed in the paddock's dominant zone (largest area
-    share) at the pixel nearest that zone's centroid (+ heterogeneity penalty). Extras: allocated
-    across zones by area (min 1/zone) and picked the same way with spacing to all sites.
+    --farm-zones. Anchors: --min-per-paddock per paddock, placed in the paddock's dominant zone
+    (largest area share) at the pixel nearest that zone's centroid (+ heterogeneity penalty).
+    --total-sites is a hard upper limit. Extras: allocated across zones by the chosen allocation
+    with an optional mandatory --min-zone-sites floor, and picked with spacing to all sites.
     """
     z_arrays = design["z_arrays"]
     placement_mode = str(getattr(args, "site_placement", "centroid"))
     bal_orders: dict[int, list[tuple[int, int]]] = {}
-    total = int(getattr(args, "total_sites", 90) or 90)
+    total = int(getattr(args, "total_sites", 90))
     design_mode = str(getattr(args, "design", "hybrid"))
-    min_per = 0 if design_mode == "zones" else int(getattr(args, "min_per_paddock", 1) or 1)
+    if total <= 0:
+        raise SystemExit("--total-sites must be a positive integer")
+    min_per = 0 if design_mode == "zones" else int(getattr(args, "min_per_paddock", 1))
+    if min_per < 0:
+        raise SystemExit("--min-per-paddock must be >= 0")
+    min_zone_req = int(getattr(args, "min_zone_sites", 0) or 0)
+    if min_zone_req < 0:
+        raise SystemExit("--min-zone-sites must be >= 0")
     h_med = float(np.median(h[interior])) or 1.0
     hn = h / h_med
     rows_all, cols_all = np.nonzero(interior)
     fids = sorted(int(v) for v in np.unique(interior_idx[interior]))
+    anchor_fids = [fid for fid in fids
+                   if int((interior & (interior_idx == fid)).sum()) >= max(16, block_px * block_px)]
     all_chosen: list[dict[str, Any]] = []
     pad_meta: dict[int, dict[str, Any]] = {}
     seps: list[float] = []
@@ -2612,6 +2646,24 @@ def select_hybrid(
         kmethod = "inertia elbow (max distance to chord, Kneedle-style) over k=2..%d" % kmax
         log_fn("Zone count diagnostics: " + ", ".join(f"k={d['k']}: var={d['var_explained']:.2f}" for d in k_diag))
     K = int(min(max(2, K), max(2, len(Xbf) // 5)))
+    anchor_required = len(anchor_fids) * min_per
+    min_zone_total = K * min_zone_req
+    min_budget = anchor_required + min_zone_total
+    if total < min_budget:
+        shortfall = min_budget - total
+        parts = []
+        if anchor_required:
+            parts.append(f"{anchor_required} paddock anchors = {len(anchor_fids)} in-scope paddocks x --min-per-paddock {min_per}")
+        if min_zone_total:
+            parts.append(f"{min_zone_total} mandatory zone sites = {K} strata x --min-zone-sites {min_zone_req}")
+        if not parts:
+            parts.append("at least one requested site")
+        raise SystemExit(
+            f"Budget infeasible: --total-sites {total} is below the minimum required budget {min_budget} "
+            f"(shortfall {shortfall}). Constraints: " + "; ".join(parts) + ". "
+            f"Increase --total-sites to at least {min_budget} or reduce the mandatory allocations."
+        )
+    extra_budget = max(0, total - anchor_required)
     inert_f, labels_fit, centers, mind_block = kmeans_masked(Xbf, obsf, zone_w_arr, K, seed=42, n_init=6, max_iter=100)
     labels_block = np.full(len(Xb), -1, dtype=int)
     labels_block[valid_blocks] = labels_fit
@@ -2640,11 +2692,9 @@ def select_hybrid(
                  "unplaced_zone_sites": info.get("unplaced_zone_sites", [])})
 
     # ---------------- paddock metadata + anchors in each paddock's dominant zone
-    for fid in fids:
+    for fid in anchor_fids:
         mask_f = interior & (interior_idx == fid)
         npx = int(mask_f.sum())
-        if npx < max(16, block_px * block_px):
-            continue
         _, pd_design = paddock_design(design, features, mask_f)
         pad_meta[fid] = {
             "field_index": fid, "field": field_names[fid - 1],
@@ -2654,79 +2704,93 @@ def select_hybrid(
             "groups_used": list(pd_design["paddock_group_weights_used"].keys()),
             "yield_used": "yield" in pd_design["paddock_features"],
             "terrain_used": "terrain" in pd_design["paddock_group_weights_used"],
-            "n_sites": 0,
+            "n_sites": 0, "anchors_requested": min_per, "anchors_placed": 0,
         }
         if min_per <= 0:
             continue
         zv = labels_grid[mask_f]
         zv = zv[zv >= 0]
         if zv.size == 0:
+            for a_i in range(min_per):
+                info.setdefault("unplaced_anchors", []).append({
+                    "field": field_names[fid - 1], "anchor_index": a_i + 1,
+                    "reason": "no assigned zone pixels in paddock"})
             continue
         counts = np.bincount(zv, minlength=K)
         zdom = int(np.argmax(counts))
         site_ok = getattr(args, "_site_allow", None)
         if site_ok is None:
             site_ok = interior
-        cand = mask_f & (labels_grid == zdom) & site_ok
-        relaxed = []
-        if not cand.any():
-            # no buffer-cleared pixel in the dominant zone: use any cleared, assigned pixel in the paddock first
-            cand = mask_f & site_ok & (labels_grid >= 0)
-            if cand.any():
-                relaxed.append("dominant_zone")
-            else:
-                cand = mask_f & (labels_grid == zdom)
+        for a_i in range(min_per):
+            cand = mask_f & (labels_grid == zdom) & site_ok
+            relaxed = []
+            if not cand.any():
+                # no buffer-cleared pixel in the dominant zone: use any cleared, assigned pixel in the paddock first
+                cand = mask_f & site_ok & (labels_grid >= 0)
                 if cand.any():
-                    relaxed.append("site_buffer")
-        if not cand.any():
-            continue
-        sep = float(args.site_separation_m)
-        tree = cKDTree(np.array(picked_xy)) if picked_xy else None
-        chosen_rc = None
-        for attempt in range(2):  # bounded: requested spacing or half only
-            cur = cand.copy()
-            if tree is not None:
-                rr, cc = np.nonzero(cur)
-                if rr.size:
-                    xs = grid.transform.c + (cc + 0.5) * grid.res
-                    ys = grid.transform.f - (rr + 0.5) * grid.res
-                    dist, _ = tree.query(np.c_[xs, ys], k=1)
-                    cur[rr[dist < sep], cc[dist < sep]] = False
-            if cur.any():
-                s_ = np.where(cur, score_grid_base, np.inf)
-                r_, c_ = np.unravel_index(int(np.argmin(s_)), s_.shape)
-                chosen_rc = (int(r_), int(c_))
-                if attempt > 0:
-                    relaxed.append("separation_half")
-                break
-            sep = sep / 2.0
-        if chosen_rc is None:
-            info.setdefault("unplaced_anchors", []).append(field_names[fid - 1])
-            continue
-        r_, c_ = chosen_rc
-        actual_zone = int(labels_grid[r_, c_])
-        if actual_zone < 0:
-            info.setdefault("unplaced_anchors", []).append(field_names[fid - 1])
-            continue
-        if actual_zone != zdom and "dominant_zone" not in relaxed:
-            relaxed.append("dominant_zone")
-        x, y = grid.xy(r_, c_)
-        all_chosen.append({
-            "row": r_, "col": c_, "x": x, "y": y, "cluster": 0,
-            "share_pct": round(float(counts[actual_zone]) / max(1, npx) * 100.0, 1),
-            "field_index": fid, "field": field_names[fid - 1],
-            "score": float(score_grid_base[r_, c_]), "constraints_relaxed": relaxed,
-            "anchor": True, "zone_id": actual_zone + 1, "dominant_zone_id": zdom + 1, "role": "anchor",
-            "separation_used_m": round(float(sep), 1),
-        })
-        pad_meta[fid]["n_sites"] = 1
-        picked_xy.append((x, y))
-        seps.append(float(sep))
+                    relaxed.append("dominant_zone")
+                else:
+                    cand = mask_f & (labels_grid == zdom)
+                    if cand.any():
+                        relaxed.append("site_buffer")
+            if not cand.any():
+                info.setdefault("unplaced_anchors", []).append({
+                    "field": field_names[fid - 1], "anchor_index": a_i + 1,
+                    "reason": "no candidate pixel with required boundary clearance"})
+                continue
+            sep = float(args.site_separation_m)
+            tree = cKDTree(np.array(picked_xy)) if picked_xy else None
+            chosen_rc = None
+            for attempt in range(2):  # bounded: requested spacing or half only
+                cur = cand.copy()
+                if tree is not None:
+                    rr, cc = np.nonzero(cur)
+                    if rr.size:
+                        xs = grid.transform.c + (cc + 0.5) * grid.res
+                        ys = grid.transform.f - (rr + 0.5) * grid.res
+                        dist, _ = tree.query(np.c_[xs, ys], k=1)
+                        cur[rr[dist < sep], cc[dist < sep]] = False
+                if cur.any():
+                    s_ = np.where(cur, score_grid_base, np.inf)
+                    r_, c_ = np.unravel_index(int(np.argmin(s_)), s_.shape)
+                    chosen_rc = (int(r_), int(c_))
+                    if attempt > 0:
+                        relaxed.append("separation_half")
+                    break
+                sep = sep / 2.0
+            if chosen_rc is None:
+                info.setdefault("unplaced_anchors", []).append({
+                    "field": field_names[fid - 1], "anchor_index": a_i + 1,
+                    "reason": "site spacing prevents placement at half requested separation"})
+                continue
+            r_, c_ = chosen_rc
+            actual_zone = int(labels_grid[r_, c_])
+            if actual_zone < 0:
+                info.setdefault("unplaced_anchors", []).append({
+                    "field": field_names[fid - 1], "anchor_index": a_i + 1,
+                    "reason": "chosen pixel is unassigned"})
+                continue
+            if actual_zone != zdom and "dominant_zone" not in relaxed:
+                relaxed.append("dominant_zone")
+            x, y = grid.xy(r_, c_)
+            all_chosen.append({
+                "row": r_, "col": c_, "x": x, "y": y, "cluster": 0,
+                "share_pct": round(float(counts[actual_zone]) / max(1, npx) * 100.0, 1),
+                "field_index": fid, "field": field_names[fid - 1],
+                "score": float(score_grid_base[r_, c_]), "constraints_relaxed": relaxed,
+                "anchor": True, "anchor_index": a_i + 1,
+                "zone_id": actual_zone + 1, "dominant_zone_id": zdom + 1, "role": "anchor",
+                "separation_used_m": round(float(sep), 1),
+            })
+            pad_meta[fid]["n_sites"] += 1
+            pad_meta[fid]["anchors_placed"] += 1
+            picked_xy.append((x, y))
+            seps.append(float(sep))
 
     n_anchor = len(all_chosen)
-    E = max(0, total - n_anchor)
+    E = extra_budget
 
-    # ---------------- extras: area-proportional across zones, spacing to all sites
+    # ---------------- extras: allocated across zones, spacing to all sites
     prefer_yield = bool(getattr(args, "prefer_yield_paddocks", False))
     yield_ok = None
     if prefer_yield:
@@ -2738,7 +2802,8 @@ def select_hybrid(
                 if mf.any() and float(np.isfinite(yfarr[mf]).mean()) >= 0.5:
                     yield_ok[mf] = True
     if E > 0:
-        if str(getattr(args, "zone_allocation", "area")) == "equal":
+        allocation_mode = str(getattr(args, "zone_allocation", "area"))
+        if allocation_mode == "equal":
             base = E // K
             tgt = np.full(K, base, dtype=int)
             rem = E - int(tgt.sum())
@@ -2746,20 +2811,18 @@ def select_hybrid(
                 raw = rem * areas / areas.sum()
                 for z in np.argsort(-raw)[:rem]:
                     tgt[z] += 1
-        elif E >= K:
-            tgt = np.ones(K, dtype=int)
-            raw = (E - K) * areas / areas.sum()
-            add = np.floor(raw).astype(int)
-            tgt += add
-            rem = E - int(tgt.sum())
-            for z in np.argsort(-(raw - add))[:max(0, rem)]:
-                tgt[z] += 1
         else:
-            raw = E * areas / areas.sum()
-            tgt = np.floor(raw).astype(int)
-            rem = E - int(tgt.sum())
-            for z in np.argsort(-(raw - tgt))[:max(0, rem)]:
-                tgt[z] += 1
+            tgt = np.full(K, min_zone_req, dtype=int)
+            rem_budget = E - int(tgt.sum())
+            if rem_budget > 0:
+                raw = rem_budget * areas / areas.sum()
+                add = np.floor(raw).astype(int)
+                tgt += add
+                rem = E - int(tgt.sum())
+                for z in np.argsort(-(raw - add))[:max(0, rem)]:
+                    tgt[z] += 1
+        if int(tgt.sum()) != E:
+            raise SystemExit(f"internal budget allocation error: allocated {int(tgt.sum())} zones sites for {E} available")
         for z in range(K):
             area_ha = float(areas[z]) * args.res_m * args.res_m / 1e4
             site_ids = []
@@ -2826,7 +2889,10 @@ def select_hybrid(
                         if chosen_rc is not None:
                             break
                     if chosen_rc is None:
-                        info.setdefault("unplaced_zone_sites", []).append({"zone": z + 1})
+                        reason = ("no available stratum area after boundary clearance"
+                                  if not cand_base.any() else
+                                  "site spacing prevents placement at half requested separation")
+                        info.setdefault("unplaced_zone_sites", []).append({"zone": z + 1, "reason": reason})
                         break
                     r_, c_ = chosen_rc
                     x, y = grid.xy(r_, c_)
@@ -2848,12 +2914,23 @@ def select_hybrid(
                     picked_xy.append((x, y))
                     site_ids.append(f"{x:.0f},{y:.0f}")
             zone_rows.append({"zone": z + 1, "area_ha": round(area_ha, 1),
-                              "target_sites": int(tgt[z]), "picked_sites": len(site_ids)})
+                              "min_required_sites": min_zone_req,
+                              "target_sites": int(tgt[z]), "picked_sites": len(site_ids),
+                              "shortfall_sites": max(0, int(tgt[z]) - len(site_ids)),
+                              "unfulfilled_constraints": []})
         for zr_ in zone_rows:
             zid = int(zr_["zone"])
             zr_["anchor_sites"] = int(sum(1 for s_ in all_chosen if int(s_.get("zone_id", 0)) == zid and s_.get("anchor")))
             zr_["zone_sites"] = int(sum(1 for s_ in all_chosen if int(s_.get("zone_id", 0)) == zid and not s_.get("anchor")))
             zr_["total_sites"] = int(sum(1 for s_ in all_chosen if int(s_.get("zone_id", 0)) == zid))
+            if zr_["picked_sites"] < zr_["target_sites"]:
+                zr_["unfulfilled_constraints"].append(
+                    f"zone {zr_['zone']}: {zr_['picked_sites']} of {zr_['target_sites']} requested zone sites placed; "
+                    f"shortfall {zr_['shortfall_sites']} (site spacing, boundary clearance or available stratum area)")
+            if zr_["picked_sites"] < zr_["min_required_sites"]:
+                zr_["unfulfilled_constraints"].append(
+                    f"zone {zr_['zone']}: mandatory --min-zone-sites {zr_['min_required_sites']} not met "
+                    f"(placed {zr_['picked_sites']})")
 
     # ---------------- per-paddock bookkeeping and ordering
     by_field: dict[int, list[dict[str, Any]]] = {}
@@ -2877,15 +2954,51 @@ def select_hybrid(
         paddock_meta.append({
             "field_index": fid, "field": m["field"], "field_id": m["field_id"],
             "area_ha": m["area_ha"], "interior_ha": m["interior_ha"], "n_sites": m["n_sites"],
+            "anchors_requested": int(m.get("anchors_requested", 0)),
+            "anchors_placed": int(m.get("anchors_placed", 0)),
             "rms1": None, "rms_chosen": None, "k_dispersion": None, "k_area": None,
             "variance_explained": None, "silhouette": None, "area_capped": False,
             "groups_used": m["groups_used"], "yield_used": m["yield_used"],
             "terrain_used": m["terrain_used"],
         })
+    n_zone_actual = len(all_chosen) - n_anchor
+    unfulfilled: list[str] = []
+    if n_anchor < anchor_required:
+        unfulfilled.append(f"paddock anchors: {n_anchor} of {anchor_required} requested placed; "
+                           f"shortfall {anchor_required - n_anchor} (site spacing, boundary clearance or available area)")
+    if n_zone_actual < E:
+        unfulfilled.append(f"zone sites: {n_zone_actual} of {E} requested placed; "
+                           f"shortfall {E - n_zone_actual} (site spacing, boundary clearance or available stratum area)")
+    for zr_ in zone_rows:
+        if zr_.get("unfulfilled_constraints"):
+            unfulfilled.extend(zr_["unfulfilled_constraints"])
+    if len(all_chosen) < total:
+        unfulfilled.append(f"total sites: {len(all_chosen)} of {total} requested; shortfall {total - len(all_chosen)}")
+    assert len(all_chosen) <= total, f"internal error: placed {len(all_chosen)} sites above --total-sites {total}"
+    budget_info = {
+        "total_sites_requested": total,
+        "total_sites_achieved": len(all_chosen),
+        "in_scope_paddocks": len(anchor_fids),
+        "min_per_paddock": min_per,
+        "anchor_sites_requested": anchor_required,
+        "anchor_sites_achieved": n_anchor,
+        "farm_zones": K,
+        "min_zone_sites": min_zone_req,
+        "min_total_required": min_budget,
+        "zone_sites_requested": E,
+        "zone_sites_achieved": n_zone_actual,
+        "total_shortfall": max(0, total - len(all_chosen)),
+        "unfulfilled_constraints": unfulfilled,
+    }
     info["anchors"] = n_anchor
+    info["anchor_target"] = anchor_required
     info["extra_target"] = E
-    info["extra_sites"] = len(all_chosen) - n_anchor
+    info["extra_sites"] = n_zone_actual
+    info["min_zone_sites"] = min_zone_req
     info["site_count"] = len(all_chosen)
+    info["budget"] = budget_info
+    info["unplaced_anchors"] = info.get("unplaced_anchors", [])
+    info["unplaced_zone_sites"] = info.get("unplaced_zone_sites", [])
     return all_chosen, paddock_meta, zone_rows, seps, info
 
 
@@ -3262,8 +3375,12 @@ def run(args: argparse.Namespace) -> int:
             "design": str(getattr(args, "design", "zones")),
             "total_sites_target": hybrid_info["total_target"],
             "anchors": hybrid_info["anchors"],
+            "anchor_sites_requested": hybrid_info.get("anchor_target", hybrid_info["anchors"]),
             "extra_sites": len(all_chosen) - hybrid_info["anchors"],
+            "zone_sites_requested": hybrid_info.get("extra_target", len(all_chosen) - hybrid_info["anchors"]),
             "min_per_paddock": args.min_per_paddock,
+            "min_zone_sites": hybrid_info.get("min_zone_sites", 0),
+            "budget": hybrid_info.get("budget", {}),
             "farm_zones": hybrid_info["farm_zones"],
             "zone_features": hybrid_info.get("zone_features", []),
             "zone_groups": hybrid_info.get("zone_groups", []),
@@ -3282,7 +3399,7 @@ def run(args: argparse.Namespace) -> int:
             "zone_rows": zone_rows,
             "strata_res_m": args.strata_res_m,
             "paddock_summary": paddock_rows,
-            "note": "Hybrid farm-wide budget: one anchor site per paddock (paddock coverage; role=anchor) plus extra sites (role=zone) allocated across farm-wide covariate strata in proportion to zone area. Anchors are reported separately and are not unbiased zone-mean replicates; zone_sites are the area-allocated stratum sample. Strata are covariate classes, not contiguous management zones. Yield_farm is included where available via masked k-means; missing values are never zero-filled.",
+            "note": "Hybrid farm-wide budget: --total-sites is a hard upper limit; --min-per-paddock anchors per in-scope paddock (paddock coverage; role=anchor) plus zone sites (role=zone) allocated across farm-wide strata with optional --min-zone-sites. Anchors are a separate estimand and are not unbiased zone-mean replicates; zone_sites are the stratum sample. Strata are covariate classes, not contiguous management zones. Yield_farm is included where available via masked k-means; missing values are never zero-filled. Requested versus achieved counts and any spatial shortfalls are in selection.budget.",
             "paddock_design": {m["field_id"]: {"groups_used": m.get("groups_used"), "yield_used": m.get("yield_used"),
                                                 "terrain_used": m.get("terrain_used")} for m in paddock_meta},
         }
@@ -3417,7 +3534,7 @@ def selftest() -> int:
     args2 = argparse.Namespace(
         res_m=10.0, strata_res_m=40.0, site_separation_m=20.0, site_placement="centroid",
         prefer_yield_paddocks=False, design="hybrid", min_per_paddock=1, total_sites=8,
-        farm_zones=2, zone_allocation="equal", _site_allow=interior2,
+        farm_zones=2, zone_allocation="equal", min_zone_sites=3, _site_allow=interior2,
     )
     h2 = np.ones(grid2.shape(), dtype="float32")
     chosen2, pad_meta2, zone_rows2, seps2, info2 = select_hybrid(
@@ -3441,7 +3558,53 @@ def selftest() -> int:
             if int(s["zone_id"]) != int(s["dominant_zone_id"]):
                 assert "dominant_zone" in s["constraints_relaxed"], f"anchor outside dominant without flag: {s}"
 
-    print(f"selftest OK: silhouette k={k}, dispersion homogeneous k={k_h} / variable k={k_v}, sites={len(chosen)}; hybrid K={info2['farm_zones']} anchors={roles2.count('anchor')} zone sites={roles2.count('zone')}; yield gap fill preserves NaN")
+    # budget regression: insufficient anchor budget must fail before placement with a clear message
+    import copy as _copy
+    a_anchor = argparse.Namespace(**vars(args2)); a_anchor.total_sites = 1; a_anchor.min_zone_sites = 0
+    try:
+        select_hybrid(a_anchor, features2, design2, grid2, g2, names2, interior2, idx2, h2, block_px=4,
+                      log_fn=lambda msg: None)
+    except SystemExit as exc:
+        msg = str(exc)
+        assert "Budget infeasible" in msg and "shortfall 1" in msg and "paddock anchors" in msg, msg
+    else:
+        raise AssertionError("insufficient anchor budget was accepted")
+
+    # budget regression: insufficient mandatory stratum minimum must fail with stratum constraint named
+    a_zone = argparse.Namespace(**vars(args2)); a_zone.total_sites = 7; a_zone.min_zone_sites = 3
+    try:
+        select_hybrid(a_zone, features2, design2, grid2, g2, names2, interior2, idx2, h2, block_px=4,
+                      log_fn=lambda msg: None)
+    except SystemExit as exc:
+        msg = str(exc)
+        assert "Budget infeasible" in msg and "min-zone-sites" in msg and "shortfall 1" in msg, msg
+    else:
+        raise AssertionError("insufficient stratum budget was accepted")
+
+    # multiple anchors per paddock
+    a_multi = argparse.Namespace(**vars(args2)); a_multi.total_sites = 10; a_multi.min_per_paddock = 2
+    a_multi.min_zone_sites = 0
+    chosen_m, pad_meta_m, zone_rows_m, _seps_m, info_m = select_hybrid(
+        a_multi, features2, design2, grid2, g2, names2, interior2, idx2, h2, block_px=4,
+        log_fn=lambda msg: None,
+    )
+    assert len(chosen_m) == 10, f"multiple-anchor budget expected 10 sites, got {len(chosen_m)}"
+    assert sum(1 for s_ in chosen_m if s_.get("role") == "anchor") == 4, "expected 2 anchors x 2 paddocks"
+    assert all(int(m.get("anchors_placed", 0)) == 2 for m in pad_meta_m), f"expected 2 anchors/paddock: {pad_meta_m}"
+    assert all(int(s_.get("anchor_index", 0)) in (1, 2) for s_ in chosen_m if s_.get("role") == "anchor")
+
+    # spatially infeasible placement must report shortfall, not silently relax mandatory requirements
+    a_space = argparse.Namespace(**vars(args2)); a_space.site_separation_m = 1e9
+    chosen_s, _pm_s, _zr_s, _seps_s, info_s = select_hybrid(
+        a_space, features2, design2, grid2, g2, names2, interior2, idx2, h2, block_px=4,
+        log_fn=lambda msg: None,
+    )
+    assert len(chosen_s) <= a_space.total_sites, "hard total-site cap exceeded"
+    assert len(chosen_s) < a_space.total_sites, "expected spatial shortfall with huge separation"
+    assert info_s["budget"]["total_shortfall"] == a_space.total_sites - len(chosen_s)
+    assert info_s["budget"]["unfulfilled_constraints"], "spatial shortfall not reported"
+
+    print(f"selftest OK: silhouette k={k}, dispersion homogeneous k={k_h} / variable k={k_v}, sites={len(chosen)}; hybrid K={info2['farm_zones']} anchors={roles2.count('anchor')} zone sites={roles2.count('zone')}; budget/multi-anchor/spatial checks pass; yield gap fill preserves NaN")
     return 0
 
 
@@ -3476,11 +3639,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--site-separation-m", type=float, default=250.0, help="cap on site spacing inside a paddock (m)")
     s.add_argument("--design", choices=["hybrid", "zones", "per_paddock"], default="hybrid",
                    help="hybrid (default): 1 anchor per paddock + sites across farm-wide zones; zones: no paddock anchors; per_paddock: legacy k per paddock")
-    s.add_argument("--total-sites", type=int, default=90, help="hybrid target total sites across the farm")
+    s.add_argument("--total-sites", type=int, default=90, help="hybrid hard upper limit on total sites across the farm (never exceeded)")
     s.add_argument("--farm-zones", type=int, default=None, help="hybrid: number of farm-wide zones (default round(total/3))")
     s.add_argument("--site-placement", choices=["centroid", "random", "spatial_balanced"], default="centroid",
                    help="zone extra placement: centroid (purposive typical pixel, default), random (seeded random within zone with spacing), or spatial_balanced (seeded Halton/BAS-style balanced order within zone)")
-    s.add_argument("--min-per-paddock", type=int, default=1, help="hybrid: anchor sites per paddock")
+    s.add_argument("--min-per-paddock", type=int, default=1, help="hybrid: anchor sites required per in-scope paddock (multiple anchors supported)")
+    s.add_argument("--min-zone-sites", type=int, default=0, help="hybrid: mandatory minimum additional (non-anchor) sites per farm-wide zone; default 0")
     s.add_argument("--k-rule", choices=["dispersion", "silhouette"], default="dispersion",
                    help="dispersion: within-stratum RMS target + area floor (default); silhouette: legacy rule")
     s.add_argument("--dispersion-target", type=float, default=None,

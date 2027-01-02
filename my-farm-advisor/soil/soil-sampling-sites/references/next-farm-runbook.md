@@ -6,7 +6,7 @@ scripts. All paths below are placeholders (`RUN=/path/to/run/<farm>`, `OUT=$RUN/
 ## 0. Decisions to make first
 
 Record these before running; see SKILL.md "Required decisions for a new property":
-objective/estimand; farm-to-field scope from `deere-agent fields --farm NAME` plus excluded-field audit; headland and site buffer; total sites / anchors / equal-vs-area allocation; K and stability evidence; weights and whether SLGA soil is excluded (run `audit_slga_uncertainty.py`); property-specific barest replace/mask fields; yield archive/seasons, `prefer-yield-paddocks` and missing-yield handling; site placement/separation and lab depth/composite protocol. Do not copy Burrandong's K=6/no-soil/59-site choices without checking them on the new property.
+objective/estimand; farm-to-field scope from `deere-agent fields --farm NAME` plus excluded-field audit; headland and site buffer; total sites / anchors / equal-vs-area allocation; K and stability evidence; weights and whether SLGA soil is excluded (run `audit_slga_uncertainty.py`); property-specific barest replace/mask fields; yield archive/seasons, `prefer-yield-paddocks` and missing-yield handling; site placement/separation and lab depth/composite protocol. Do not copy Burrandong's K=6/no-soil/59-site choices without checking them on the new property. The canonical Burrandong total is 59 = 41 in-scope paddock anchors + 18 zone sites (3 per stratum); pass `--min-zone-sites 3` only when that per-stratum minimum is mandatory (the equal allocation already produces 3 each). `--total-sites` is a hard upper limit and infeasible budgets fail before placement.
 
 ## 1. Boundaries first
 
