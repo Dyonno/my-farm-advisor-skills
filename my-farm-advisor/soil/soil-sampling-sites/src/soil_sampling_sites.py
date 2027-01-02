@@ -1977,6 +1977,8 @@ def write_paddock_tables(
                 "area_ha": m["area_ha"],
                 "interior_ha": m["interior_ha"],
                 "n_sites": m["n_sites"],
+                "anchors_requested": m.get("anchors_requested"),
+                "anchors_placed": m.get("anchors_placed"),
                 "rms1": m.get("rms1"),
                 "rms_chosen": m.get("rms_chosen"),
                 "k_dispersion": m.get("k_dispersion"),
@@ -2221,15 +2223,27 @@ def write_report(
                 lines.append(f"  - {item}")
         else:
             lines.append("- All requested allocations were met.")
+        zone_rows_rep = meta.get("selection", {}).get("zone_rows") or []
+        if zone_rows_rep:
+            lines.append("")
+            lines.append("| stratum | area ha | min zone sites | requested zone sites | achieved zone sites | shortfall | anchors | total sites |")
+            lines.append("|---|---|---|---|---|---|---|---|")
+            for zr_ in zone_rows_rep:
+                lines.append(f"| {zr_.get('zone')} | {_fmt(zr_.get('area_ha'), 1)} | {zr_.get('min_required_sites', 0)} | "
+                             f"{zr_.get('target_sites')} | {zr_.get('picked_sites')} | {zr_.get('shortfall_sites', 0)} | "
+                             f"{zr_.get('anchor_sites', 0)} | {zr_.get('total_sites', 0)} |")
         lines.append("")
     lines.append("## Sites per paddock")
     lines.append("")
-    lines.append("| field | area ha | interior ha | sites | dispersion before | dispersion after | variance explained | silhouette | min site-boundary dist (m) |")
-    lines.append("|---|---|---|---|---|---|---|---|---|")
+    lines.append("| field | area ha | interior ha | anchors req/placed | sites | dispersion before | dispersion after | variance explained | silhouette | min site-boundary dist (m) |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|")
     for r in paddock_rows:
         if r["n_sites"] <= 0:
             continue
-        lines.append(f"| {r['field']} | {_fmt(r['area_ha'], 1)} | {_fmt(r['interior_ha'], 1)} | {r['n_sites']} | "
+        ar_ = r.get("anchors_requested")
+        ap_ = r.get("anchors_placed")
+        anchor_txt = "" if ar_ is None else f"{ar_}/{ap_}"
+        lines.append(f"| {r['field']} | {_fmt(r['area_ha'], 1)} | {_fmt(r['interior_ha'], 1)} | {anchor_txt} | {r['n_sites']} | "
                      f"{_fmt(r.get('rms1'), 2)} | {_fmt(r.get('rms_chosen'), 2)} | "
                      f"{_fmt(r['variance_explained'], 3)} | {_fmt(r['silhouette'], 3)} | {_fmt(r['min_site_boundary_dist_m'], 1)} |")
     lines.append("")
