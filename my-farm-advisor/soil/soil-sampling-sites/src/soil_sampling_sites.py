@@ -2411,6 +2411,43 @@ def kmeans_masked(X: np.ndarray, obs: np.ndarray, w: np.ndarray, k: int, *,
     return best
 
 
+
+def _halton(i: int, base: int) -> float:
+    f = 1.0
+    r = 0.0
+    while i > 0:
+        f /= base
+        r += f * (i % base)
+        i //= base
+    return r
+
+
+def _halton_order(mask: np.ndarray, rng: np.random.Generator) -> list[tuple[int, int]]:
+    """Return a spatially balanced candidate order for a boolean zone mask."""
+    rr, cc = np.nonzero(mask)
+    if len(rr) == 0:
+        return []
+    rmin, rmax = int(rr.min()), int(rr.max())
+    cmin, cmax = int(cc.min()), int(cc.max())
+    n_points = int(min(120000, max(4000, len(rr) * 8)))
+    shift_u, shift_v = float(rng.random()), float(rng.random())
+    seen: set[tuple[int, int]] = set()
+    order: list[tuple[int, int]] = []
+    for i in range(1, n_points + 1):
+        u = (_halton(i, 2) + shift_u) % 1.0
+        v = (_halton(i, 3) + shift_v) % 1.0
+        r_ = min(rmax, rmin + int(u * (rmax - rmin + 1)))
+        c_ = min(cmax, cmin + int(v * (cmax - cmin + 1)))
+        if mask[r_, c_] and (r_, c_) not in seen:
+            seen.add((r_, c_))
+            order.append((r_, c_))
+    rest = [(int(r), int(c)) for r, c in zip(rr, cc) if (int(r), int(c)) not in seen]
+    if rest:
+        idx = rng.permutation(len(rest))
+        order.extend(rest[j] for j in idx)
+    return order
+
+
 def select_hybrid(
     args: argparse.Namespace,
     features: dict[str, np.ndarray],
@@ -2433,6 +2470,8 @@ def select_hybrid(
     across zones by area (min 1/zone) and picked the same way with spacing to all sites.
     """
     z_arrays = design["z_arrays"]
+    placement_mode = str(getattr(args, "site_placement", "centroid"))
+    bal_orders: dict[int, list[tuple[int, int]]] = {}
     total = int(getattr(args, "total_sites", 90) or 90)
     design_mode = str(getattr(args, "design", "hybrid"))
     min_per = 0 if design_mode == "zones" else int(getattr(args, "min_per_paddock", 1) or 1)
@@ -2665,10 +2704,23 @@ def select_hybrid(
                                 dist, _ = tree.query(np.c_[xs, ys], k=1)
                                 cur[rr[dist < sep], cc[dist < sep]] = False
                         if cur.any():
-                            if str(getattr(args, "site_placement", "centroid")) == "random":
+                            if placement_mode == "random":
                                 rr_, cc_ = np.nonzero(cur)
                                 ii_ = int(rng_place.integers(len(rr_)))
                                 r_, c_ = int(rr_[ii_]), int(cc_[ii_])
+                            elif placement_mode == "spatial_balanced":
+                                if z not in bal_orders:
+                                    bal_orders[z] = _halton_order(labels_grid == z, rng_place)
+                                hit_ = None
+                                for r_, c_ in bal_orders[z]:
+                                    if cur[r_, c_]:
+                                        hit_ = (r_, c_)
+                                        break
+                                if hit_ is None:
+                                    rr_, cc_ = np.nonzero(cur)
+                                    ii_ = int(rng_place.integers(len(rr_)))
+                                    hit_ = (int(rr_[ii_]), int(cc_[ii_]))
+                                r_, c_ = hit_
                             else:
                                 s_ = np.where(cur, sc, np.inf)
                                 r_, c_ = np.unravel_index(int(np.argmin(s_)), s_.shape)
@@ -3246,8 +3298,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="hybrid (default): 1 anchor per paddock + sites across farm-wide zones; zones: no paddock anchors; per_paddock: legacy k per paddock")
     s.add_argument("--total-sites", type=int, default=90, help="hybrid target total sites across the farm")
     s.add_argument("--farm-zones", type=int, default=None, help="hybrid: number of farm-wide zones (default round(total/3))")
-    s.add_argument("--site-placement", choices=["centroid", "random"], default="centroid",
-                   help="zone extra placement: centroid (purposive typical pixel, default) or random (seeded random within zone with spacing)")
+    s.add_argument("--site-placement", choices=["centroid", "random", "spatial_balanced"], default="centroid",
+                   help="zone extra placement: centroid (purposive typical pixel, default), random (seeded random within zone with spacing), or spatial_balanced (seeded Halton/BAS-style balanced order within zone)")
     s.add_argument("--min-per-paddock", type=int, default=1, help="hybrid: anchor sites per paddock")
     s.add_argument("--k-rule", choices=["dispersion", "silhouette"], default="dispersion",
                    help="dispersion: within-stratum RMS target + area floor (default); silhouette: legacy rule")

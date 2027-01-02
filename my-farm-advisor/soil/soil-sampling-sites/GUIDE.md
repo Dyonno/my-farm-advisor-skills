@@ -180,7 +180,7 @@ interiors; interior erosion is `--headland-m` default 36 m only (plot radius 20 
   interior). K chosen by inertia elbow over k=2..24 (`--farm-zones` overrides);
 - extras apportioned by zone area (largest remainder), with at least one per zone when extras
   allow (here 50 extras over 8 zones → 3–9 extras per zone, plus 40 anchors);
-- within a zone the default extra site is the pixel nearest the zone centroid (± local heterogeneity penalty); `--site-placement random` uses a seeded random feasible pixel and records `placement`, `candidate_pixels` and approximate inclusion probability,
+- within a zone the default extra site is the pixel nearest the zone centroid (± local heterogeneity penalty); `--site-placement random` uses a seeded random feasible pixel and `--site-placement spatial_balanced` uses a seeded Halton/BAS-style candidate order; both record `placement`, `candidate_pixels` and approximate inclusion probability,
   keeping ≥ `--site-separation-m` from every selected site (halved then ignored if needed);
 - per-paddock site counts are at least 1 (anchors) and otherwise an outcome; `sites.csv` records
   `zone_id` (1..K) and `role` (anchor/zone). `provenance.json` -> `selection.zone_rows` with

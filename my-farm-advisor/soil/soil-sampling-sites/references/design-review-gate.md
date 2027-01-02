@@ -30,8 +30,10 @@ Benchmarks: Filippi's commercial dryland farms sampled 1 per 80–100 ha (p. 61)
   members of the class estimator; allocate all estimator samples consistently with area and the
   intended estimand; use random/spatially balanced locations with known inclusion probabilities,
   adequate replicates, and a fixed depth/lab protocol.
-- `--design hybrid` anchors are assigned to their zone and count toward zone totals, but they are
-  paddock-representative locations in the dominant zone, not random zone replicates. Legacy per-paddock strata: call them **candidate strata**, not
+- `--design hybrid` anchors are assigned to their zone for mapping but reported separately from
+  the area-allocated class sample (`zone_rows`: `zone_sites` vs `anchor_sites`), so do not add
+  them into class totals when estimating class means. They are paddock-representative locations
+  in the dominant zone, not random zone replicates. Legacy per-paddock strata: call them **candidate strata**, not
   management zones; no "zone" or "map" language in the report while `n_sites == k` and k-means
   labels are not spatially contiguous by construction.
 - Legacy soil tests are not automatic zone validation. Join them to the current interior mask and
@@ -115,7 +117,7 @@ Design rationale and sensitivity checklist:
    Keep a coverage mask, season count and annual maps; keep the within-paddock index separately
    for site scoring. Check whether yield adds information beyond NDVI (Burrandong point-level
    Spearman: NDVI median 0.27, p90 0.31, p10 -0.04, CV -0.02 - useful but modest).
-2. **Missing yield - do not assume masking works because the clustering supports a mask.** Trace `yield_farm` from raw point support through permitted nearest fill, feature `.npz`/GeoTIFF, 40 m blocks, and final observation mask. In the current implementation, residual interior cells beyond the 30 m fill can be assigned finite zero before clustering; preserve the raw/filled mask and set residuals back to NaN. Test an all-missing block explicitly (it must be rejected or handled by a defined fallback, not assigned arbitrarily). Afterward compare yield-included and yield-free zones, and inspect class-specific yield coverage/crop-season composition. Model imputation is an alternative only with held-out-paddock validation.
+2. **Missing yield - do not assume masking works because the clustering supports a mask.** Trace `yield_farm` from raw point support through permitted nearest fill, feature `.npz`/GeoTIFF, 40 m blocks, and final observation mask. Residual interior cells beyond the fill radius must stay NaN: `_fill_yield_gaps()` sets them missing and records `remaining_missing_cells` per paddock; inspect the raster/stats and test one gap inside and one beyond the radius. Historically a zero-fill path could assign the residual cells finite zero before clustering, so treat any new fill path as untrusted until that test passes. Afterward compare yield-included and yield-free zones, and inspect class-specific yield coverage/crop-season composition. Model imputation is an alternative only with held-out-paddock validation.
 3. Re-run the k diagnostics with yield in the feature set, keep annual maps and check rank
    reversals across seasons (pp. 47-49) and single-season paddocks. Report the missing-data
    choice and sensitivity (with vs without yield). On Burrandong the masked k-means with
@@ -136,6 +138,13 @@ Design rationale and sensitivity checklist:
 
 ## 6. Layers worth adding (test, don't assume)
 
+- **Coarse model support and no-soil sensitivity.** SLGA estimates are native ~90 m models;
+  resampling them to the 10 m grid does not make them 10 m evidence. Removing the soil group
+  (`--weights '{"soil":0}'`) changed the Burrandong partition materially (zone ARI 0.525 vs
+  with-soil; 49/90 sites within 100 m), so report whether the strata depend on modelled soil
+  layers and carry their prediction intervals when available. A zero-weight group must be
+  omitted from both the zone feature list and `paddock_design`; otherwise the run raises
+  `KeyError` on a feature absent from `z_arrays`.
 - **Elevation/DEM** is now standard: absolute harvest `Elevation` with Copernicus GLO-30 fill
   (40/40 paddocks here), validated r = 0.9997. It screens landform/water redistribution, but a
   regional DEM resolves paddock-scale relief, not the 3–5 cm depressions of the gilgai case
