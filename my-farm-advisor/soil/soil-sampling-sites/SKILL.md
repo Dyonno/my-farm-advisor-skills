@@ -4,7 +4,7 @@ description: "Select soil sampling sites: zones and absolute layers."
 license: MIT
 metadata:
   author: Boreal Bytes
-  version: "1.19.0"
+  version: "1.20.0"
   category: geospatial
   tags: [soil-sampling, ndvi, barest-earth, yield, stratification, australia, slga]
 ---
@@ -13,7 +13,7 @@ metadata:
 
 _Pick defensible soil-test sites from satellite, soil, yield and harvest-DEM evidence._
 
-Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybrid`): one purposive anchor per paddock in its dominant farm-wide class plus area-allocated extra sites. The anchors are added after extra-site allocation, so final counts including anchors are not necessarily proportional to class area. Centroid-nearest locations are not probability samples; assigning anchors a class label does not make them unbiased class replicates. Call these labels covariate strata unless contiguous, actionable management units and soil-property contrasts have been validated. K defaults to a max-distance-to-chord inertia heuristic over k=2..24; it is a project rule, not evidence that the data contain natural classes. When a seed/bootstrap stability audit shows a lower K is materially more reproducible, prefer that lower stable K and document the choice (the current Greater Burrandong canonical run is `--farm-zones 6 --weights '{"soil":0}' --total-sites 58 --zone-allocation equal --site-buffer-m 20 --prefer-yield-paddocks`; K=8 came from the auto elbow but K=6 had seed median ARI 0.998 vs 0.919). `--design zones` drops anchors; legacy `--design per_paddock` uses one site per local stratum. None of these designs alone supports unbiased means, confidence intervals, or soil-property maps.
+Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybrid`): one purposive anchor per paddock in its dominant farm-wide class plus area-allocated extra sites. The anchors are added after extra-site allocation, so final counts including anchors are not necessarily proportional to class area. Centroid-nearest locations are not probability samples; assigning anchors a class label does not make them unbiased class replicates. Call these labels covariate strata unless contiguous, actionable management units and soil-property contrasts have been validated. K defaults to a max-distance-to-chord inertia heuristic over k=2..24; it is a project rule, not evidence that the data contain natural classes. When a seed/bootstrap stability audit shows a lower K is materially more reproducible, prefer that lower stable K and document the choice (the current Greater Burrandong canonical run is `--farm-zones 6 --weights '{"soil":0}' --total-sites 59 --zone-allocation equal --site-buffer-m 20 --prefer-yield-paddocks` (41 paddocks incl. Snakes on Crookys; 41 anchors + 18 zone sites = 3 per stratum); K=8 came from the auto elbow but K=6 had seed median ARI 0.998 vs 0.919). `--design zones` drops anchors; legacy `--design per_paddock` uses one site per local stratum. None of these designs alone supports unbiased means, confidence intervals, or soil-property maps.
 
 ## Start here
 
@@ -39,6 +39,11 @@ Default design is a **hybrid farm-wide covariate-strata screen** (`--design hybr
   SLGA 5th/95th percentile layers, follow [references/slga-prediction-intervals.md](references/slga-prediction-intervals.md):
   fetch the `_05_`/`_95_` DAP components, depth-weight to 0-10 cm, and compare zone-mean range with
   the median interval half-width before treating modelled soil differences as real.
+- When refreshing the model boundary file from John Deere Operations Centre active boundaries,
+  follow [references/deere-active-boundaries.md](references/deere-active-boundaries.md): pull the
+  active-boundary GeoJSON from the deere-agent socket, join existing farm labels on `field_id`
+  (an organization can contain other distant farms), write a clean single-layer GPKG, and rerun
+  the full model because boundary geometry changes alter masks and cached features.
 - Read the soil routing table at [../soil-routing.md](../soil-routing.md) and the provider guides
   ([../australia-soil/GUIDE.md](../australia-soil/GUIDE.md), [../soilgrids-global/GUIDE.md](../soilgrids-global/GUIDE.md))
   when the working location is outside Australia.
@@ -335,6 +340,7 @@ usually a self-contained **HTML info page with images** (`index.html` + `images/
   `role` is `anchor`/`zone`, `features/zones.tif` stores 0..K-1 (check `raster == zone_id - 1`)
   and `-1` outside the eroded interior, and `map_zones.png` must show every zone.
 - Every site must be inside its paddock, ≥ `headland_m + site_buffer_m` from the boundary (56 m in the current canonical run; allow half a 10 m cell for rasterisation), minimum spacing ≥ `--site-separation-m`, and `sites.csv` must show a per-paddock count consistent with `paddock_summary.csv`.
+- After a boundary refresh, `boundaries.gpkg` must expose a single layer (usually `active_field_boundaries`) and a current `export_date`; compare area and geometry IoU against the backup; a vertex change with unchanged areas can still alter 40 m blocks and zone labels, so require a full feature rebuild and compare zone ARI/site displacement.
 - `./scripts/validate.sh` from the repo root covers skill metadata/links and repo hygiene.
 - With `--barest-mask-fields`: `provenance.json` -> `barest.masked_fields` lists the paddocks;
   `barest_blue` and `bare_bsi` are NaN over their interiors in `features/*.tif`; their

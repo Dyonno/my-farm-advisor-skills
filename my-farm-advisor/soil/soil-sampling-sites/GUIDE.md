@@ -418,3 +418,8 @@ Canonical Greater Burrandong run: `--total-sites 58 --farm-zones 6 --weights '{"
 ## Current boundary refresh (2027-01-02)
 
 Active boundaries refreshed from John Deere Operations Centre for the 47 fields labelled Burrandong (30), Murroomba (11), Crookys (6); 42 additional active fields 20–30 km north/east of these farm extents were excluded (see `run_burrandong/boundaries_refresh_20270102.md`). The refreshed model run is `out_deere_20270102/` (promoted to `out/`); prior run preserved at `out_pre_deere/`.
+
+
+## Snakes boundary addition (2027-01-02)
+
+User confirmed Snakes (66.8 ha, 2026 seeding canola) belongs to Crookys. Added to `boundaries.gpkg` (now 48 fields: Burrandong 30, Murroomba 11, Crookys 7), rerun canonical 59 sites = 41 anchors + 18 zone sites (3 per stratum), min clearance 56.4 m; prior run at `out_pre_snakes/`.
