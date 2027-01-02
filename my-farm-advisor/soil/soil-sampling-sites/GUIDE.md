@@ -393,3 +393,8 @@ Typical WA wheatbelt farm (~2,000 ha, 40 paddocks) at 10 m:
 - `src/soil_sampling_sites.py` — the CLI/module (fetch, design, per-paddock selection, outputs, selftest).
 - `examples/README.md` — example invocation and expected artifacts.
 - `../../scripts/validate.sh` — repo validator.
+
+
+## Greater Burrandong current decision (2027-01-02)
+
+The five SLGA soil attributes are excluded from the zonal model (`--weights '{"soil":0}'`) because the SLGA ~90 m 5th-95th prediction intervals are much larger than the between-stratum differences; the no-soil K=6 run is the current canonical `run_burrandong/out/`. SLGA remains a post-hoc/pilot covariate, not a zone driver. Re-enable it with a non-zero soil weight only for a deliberate sensitivity comparison.

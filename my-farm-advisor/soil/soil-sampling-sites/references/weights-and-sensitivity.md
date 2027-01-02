@@ -100,6 +100,17 @@ vs yield-focused management) before tuning; without an external soil-test target
 mostly overfits the covariates. Re-run the check on the current stack rather than quoting these
 numbers, and report the range instead of defending one weighting.
 
+## Group ablation — zero one group at a time
+
+Weight sweeps move the centre of the mix; group ablation shows which evidence the partition
+actually depends on. Run `--weights '{"<group>":0}' --reuse-features --farm-zones 8` into a
+variant directory and compare zone ARI and site movement against the full-stack baseline. At
+Burrandong (K fixed 8): removing NDVI gave zone ARI 0.263 (43/90 sites within 100 m), SLGA soil
+0.525 (49/90), yield 0.551 (51/90), barest blue 0.612 (39/90), terrain 0.712 (50/90). No group is
+neutral; NDVI has the largest influence, followed by soil and yield. These are sensitivity
+diagnostics, not an agronomic ranking — report them beside weight sweeps, and fix K when
+comparing groups because the elbow can move with the feature set.
+
 If the user wants weights to be evidence-based rather than assumed, the options are: fit them
 against soil-test/lab results once available, run a structured elicitation with the agronomist,
 or adopt equal group weights as a no-prior default.

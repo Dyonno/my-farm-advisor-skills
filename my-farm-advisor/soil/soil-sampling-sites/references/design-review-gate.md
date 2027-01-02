@@ -29,7 +29,10 @@ Benchmarks: Filippi's commercial dryland farms sampled 1 per 80–100 ha (p. 61)
   site. To formalise class means, decide whether anchors are separate paddock-coverage samples or
   members of the class estimator; allocate all estimator samples consistently with area and the
   intended estimand; use random/spatially balanced locations with known inclusion probabilities,
-  adequate replicates, and a fixed depth/lab protocol.
+  adequate replicates, and a fixed depth/lab protocol. `--site-placement spatial_balanced`
+  (seeded Halton/BAS-style order within zone) or `random` is probability-style, but hard spacing
+  makes the recorded `approx_inclusion_prob` approximate; do not call it design-based without
+  exact or Monte-Carlo inclusion probabilities.
 - `--design hybrid` anchors are assigned to their zone for mapping but reported separately from
   the area-allocated class sample (`zone_rows`: `zone_sites` vs `anchor_sites`), so do not add
   them into class totals when estimating class means. They are paddock-representative locations
@@ -101,6 +104,15 @@ of the decision properties below a stated target, and (c) leaves n >= 3 sites pe
 the budget (K <= total/n). Report K, the diagnostics and the chosen criterion as a project
 choice.
 
+Run an explicit stability audit before defending K. On the same masked block-mean matrix, fit
+K with multiple seeds and compare labels by Adjusted Rand Index; then resample 80% of blocks
+(with replacement or without), refit, predict all blocks from the centres, and compare with the
+baseline partition. Burrandong K=8 seed-stability median ARI was 0.919 (minimum 0.573) and
+80% bootstrap median ARI 0.877 (p10 0.598); K=6 was far more reproducible (seed median 0.998)
+than K=7 (0.538) or K=8. A moderate ARI means the elbow K is explanatory, not a unique natural
+number of strata; consider K=6, consensus clustering, or label uncertainty if stability matters
+more than within-farm resolution. Report cluster block counts too, not only ARI.
+
 ## 4c. Bringing yield into farm-wide zone definition
 
 The tool now implements the following. `--yield-dir` writes two features: `yield` is the per
@@ -145,6 +157,12 @@ Design rationale and sensitivity checklist:
   layers and carry their prediction intervals when available. A zero-weight group must be
   omitted from both the zone feature list and `paddock_design`; otherwise the run raises
   `KeyError` on a feature absent from `z_arrays`.
+- **SLGA 5th-95th intervals usually swamp stratum differences.** Fetch the `_05_`/`_95_`
+  components from the same DAP collections, depth-weight to 0-10 cm, and compare
+  `range(zone means)` with the median `(p95-p05)/2`. At Burrandong the ratio was clay 0.05,
+  pH 0.10, sand 0.11, CEC 0.30, SOC 0.40: zone differences are much smaller than SLGA
+  prediction uncertainty. Treat SLGA as a broad prior, not evidence of soil-zone contrast;
+  retrieval details and outputs are in [slga-prediction-intervals.md](slga-prediction-intervals.md).
 - **Elevation/DEM** is now standard: absolute harvest `Elevation` with Copernicus GLO-30 fill
   (40/40 paddocks here), validated r = 0.9997. It screens landform/water redistribution, but a
   regional DEM resolves paddock-scale relief, not the 3–5 cm depressions of the gilgai case
@@ -169,3 +187,10 @@ external references, label project choices, and state retrieval limitations. Kee
 verdict concise and the audit trail in the report. The cheapest test
 that changes the verdict: 2–3 samples inside two or three candidate strata — if within-stratum
 spread swamps the between-stratum difference, the strata are tuning noise, not structure.
+
+Pilot protocol: select three contrasting strata (high/low yield plus a high-SOC/CEC stratum),
+place at least three independent composite samples per stratum with the same interior/spacing
+rules, take 8-12 cores within 20 m radius composited for 0-10 cm (plus 10-20 cm where acidity,
+salinity or clay-depth matters), and use the same lab methods/depths as any historical tests.
+Compare within- vs between-stratum spread and measured values against SLGA intervals; do not
+use the small historical site set as the only pilot.
